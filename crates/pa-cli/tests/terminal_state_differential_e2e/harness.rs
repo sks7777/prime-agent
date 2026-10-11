@@ -346,6 +346,16 @@ impl Termios {
             && self.cflag == other.cflag
             && self.lflag == other.lflag
             && self.cc == other.cc
+            && {
+                #[cfg(target_os = "linux")]
+                {
+                    self.line == other.line
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    true
+                }
+            }
     }
 
     pub(crate) fn describe(&self) -> String {
