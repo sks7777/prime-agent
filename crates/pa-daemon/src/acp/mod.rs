@@ -7,6 +7,7 @@ mod mcp;
 mod meta;
 mod producer;
 mod sessions;
+pub mod session_registry;
 mod types;
 mod wire_config;
 mod wire_events;
