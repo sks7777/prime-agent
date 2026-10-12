@@ -1081,6 +1081,8 @@ fn roster_entry(
         label: None,
         last_activity_at: Some(state.started_at_ms),
         activity_stale_ms: None,
+        auto_mirror_thread: None,
+        waiting_mirror_admission: None,
     }
 }
 
@@ -1292,7 +1294,8 @@ mod tests {
             thinking: None,
             cwd: None,
             spawned_by_request_id: None,
-            factory: None,
+            bb_mirror: None,
+            temperature: None,
         });
         std::future::poll_fn(|context| {
             assert!(spawn.as_mut().poll(context).is_pending());
