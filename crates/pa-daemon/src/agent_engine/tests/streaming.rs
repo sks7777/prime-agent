@@ -75,6 +75,7 @@ fn assistant_updates_stream_live_while_the_turn_runs() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        plan_code_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -152,6 +153,7 @@ fn agent_engine_streams_updates_and_final_message() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        plan_code_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -220,6 +222,7 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        plan_code_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -250,6 +253,7 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
