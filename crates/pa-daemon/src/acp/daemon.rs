@@ -1183,80 +1183,18 @@ pub(crate) async fn admit_session(
         let _ = tx.send(super::internal_error(&id, &details));
         return;
     }
-    // Idempotent `session/new` (PRIMER-3): a repeated connect (e.g. bb
-    // re-attaching after a provider crash) reuses the registered session
-    // for this cwd instead of minting a fresh ACP id and a fresh runtime
-    // session. Adoption happens only for an IDLE registered session (a
-    // clean SwitchSession): any switch failure — a foreign live holder
-    // ("Session is already active"), a transport loss, an unreadable file
-    // — means the match is not this thread's crashed session; fall
-    // through to a fresh id. The process state is fetched once and
-    // re-read only after a successful switch.
-    let (acp_session_id, admission_state) = match params
-        .cwd
-        .as_deref()
-        .filter(|cwd| !cwd.is_empty())
-    {
-        Some(requested) => {
-            let process_state = fetch_connection_state(link, &binding.active_session_id).await;
-            let registered = process_state
-                .as_ref()
-                .and_then(|state| {
-                    state
-                        .get("sessionDir")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .and_then(|session_dir| {
-                    super::session_registry::find_session_by_cwd(Path::new(&session_dir), requested)
-                });
-            match registered {
-                Some(found) => {
-                    let session_file = found.session_file.clone().unwrap_or_default();
-                    let switch = link
-                        .request(DaemonCommand::SwitchSession {
-                            id: None,
-                            active_session_id: binding.active_session_id.clone(),
-                            session_path: session_file.to_string_lossy().to_string(),
-                            cwd_override: None,
-                            rest: Map::default(),
-                        })
-                        .await;
-                    match switch {
-                        Ok(response) if response.success => {
-                            // The worker now hosts the adopted file;
-                            // re-read the state for the pickers and
-                            // the registration.
-                            (
-                                found.acp_session_id,
-                                fetch_connection_state(link, &binding.active_session_id).await,
-                            )
-                        }
-                        // Foreign live holder or another switch
-                        // failure: adopt nothing (fresh id). The
-                        // still-hosted boot session's state carries
-                        // the fresh admission below.
-                        _ => (uuid::Uuid::new_v4().to_string(), process_state),
-                    }
-                }
-                None => (uuid::Uuid::new_v4().to_string(), process_state),
-            }
-        }
-        None => (uuid::Uuid::new_v4().to_string(), None),
-    };
+    let acp_session_id = uuid::Uuid::new_v4().to_string();
+    // options.
+    let (state_value, models) = (
+        fetch_connection_state(link, &binding.active_session_id).await,
+        fetch_available_models(link, &binding.active_session_id)
+            .await
+            .unwrap_or_default(),
+    );
     let producer = UpdateProducer::new(acp_session_id.clone(), tx.clone());
     // Neither picker fetch may fail the admission: discovery failures
     // catch to an empty list, a state fetch failure degrades to no
-    // options. The state was already read by the idempotency decision;
-    // the fetch here happens only when the worker's hosted session
-    // changed after that read (a successful adoption switch).
-    let state_value = match admission_state {
-        Some(state) => Some(state),
-        None => fetch_connection_state(link, &binding.active_session_id).await,
-    };
-    let models = fetch_available_models(link, &binding.active_session_id)
-        .await
-        .unwrap_or_default();
+    // options.
     let published = picker_options_from_state(state_value.as_ref(), &models);
     let config = Arc::new(HostedConfig {
         queue: tokio::sync::Mutex::new(()),
