@@ -487,6 +487,12 @@ impl SupervisorChildSessionsInner {
         let answer_text = raw_answer
             .as_deref()
             .map(|text| cap_text(text, ANSWER_TEXT_MAX_CHARS));
+        let final_turn_error = match unsettled_session_file {
+            Some(path) => tokio::task::spawn_blocking(move || final_turn_error_from_file(&path))
+                .await
+                .unwrap_or(None),
+            None => None,
+        };
         let mut record = record.lock().await;
         // The verdict is one-shot, the answer capture is not: a first
         // capture can miss (the settle raced the worker's answer hand-off),
@@ -924,6 +930,73 @@ pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String
             .collect::<String>();
         if !text.is_empty() {
             return Some(text);
+        }
+    }
+    None
+}
+
+pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
+    use pa_types::session::{AgentMessage, FileEntry};
+    let content = std::fs::read_to_string(session_file).ok()?;
+    for line in content.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<FileEntry>(line.trim()) else {
+            continue;
+        };
+        match entry {
+            FileEntry::CustomMessage { payload, .. } => {
+                if payload.custom_type
+                    == pa_core::session_engine::agent_messaging::AGENT_MESSAGE_CUSTOM_TYPE
+                {
+                    return None;
+                }
+                if payload.custom_type
+                    != pa_core::session_engine::messages::PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
+                {
+                    continue;
+                }
+                let failed = payload
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("success"))
+                    .and_then(Value::as_bool)
+                    == Some(false);
+                if !failed {
+                    continue;
+                }
+                // The outcome row always carries the exhausted-retry text.
+                if let pa_types::ai::UserContent::Text(text) = payload.content {
+                    return Some(text);
+                }
+            }
+            FileEntry::Message {
+                message: AgentMessage::Assistant(assistant),
+                ..
+            } => {
+                if assistant.stop_reason != pa_types::ai::StopReason::Error {
+                    return None;
+                }
+                let error = assistant
+                    .error_message
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| "The final model call failed".to_string());
+                return Some(format!("Error: {error}"));
+            }
+            FileEntry::Message { .. } => return None,
+            FileEntry::Header { .. }
+            | FileEntry::ToolStarted { .. }
+            | FileEntry::ToolProgress { .. }
+            | FileEntry::ThinkingLevelChange { .. }
+            | FileEntry::ServiceTierChange { .. }
+            | FileEntry::ModelChange { .. }
+            | FileEntry::Compaction { .. }
+            | FileEntry::BranchSummary { .. }
+            | FileEntry::Custom { .. }
+            | FileEntry::ChildUsageAttributed { .. }
+            | FileEntry::Label { .. }
+            | FileEntry::SessionInfo { .. }
+            | FileEntry::SessionState { .. }
+            | FileEntry::GitState { .. }
+            | FileEntry::Unknown { .. } => {}
         }
     }
     None

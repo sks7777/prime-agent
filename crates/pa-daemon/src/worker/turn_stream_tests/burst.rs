@@ -188,7 +188,7 @@ async fn streamed_turn_pipeline_benchmark() {
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
-            plan_code_mode: None,
+            session_mode: None,
         })
         .unwrap();
         let started = std::time::Instant::now();
@@ -228,7 +228,7 @@ async fn the_last_parked_update_carries_the_final_content() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
-        plan_code_mode: None,
+        session_mode: None,
     })
     .unwrap();
     let events = turn_session_events(Arc::new(engine)).await;
@@ -274,7 +274,7 @@ async fn the_accumulated_text_delta_chunks_equal_the_final_message() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
-        plan_code_mode: None,
+        session_mode: None,
     })
     .unwrap();
     let events = turn_session_events(Arc::new(engine)).await;

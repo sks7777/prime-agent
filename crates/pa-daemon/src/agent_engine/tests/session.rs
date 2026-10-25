@@ -34,7 +34,7 @@ async fn get_commands_enumerates_skills_before_the_first_prompt() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
-            plan_code_mode: None,
+            session_mode: None,
         })
         .unwrap();
         let engine = std::sync::Arc::new(engine);
@@ -442,7 +442,7 @@ fn run_skill_prompt_body(
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
-        plan_code_mode: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);

@@ -2,7 +2,9 @@
 //! and prompt-block parsing. The served surface is the TS product's plus
 //! the stable `session/list` and `session/load`; other ACP-spec methods
 //! (`session/resume`, `session/read`, `session/clone`, cwd adoption) are
-//! not served.
+//! not served. Session modes (ACP v1 `session-config-options`) are served:
+//! `session/new` advertises a `mode` config option; `session/set_config_option`
+//! switches it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -203,6 +205,38 @@ pub enum AcpSessionUpdate {
     /// window ring and popover.
     #[serde(rename = "usage_update")]
     UsageUpdate { used: u64, size: u64 },
+    /// The session's plan entries (TS `plan`): the agent's current
+    /// plan with per-entry status. bb renders this as a checklist.
+    #[serde(rename = "plan")]
+    Plan { entries: Vec<PlanEntry> },
+}
+
+/// A plan entry's lifecycle status (TS `acpPlanEntryStatus`):
+/// `pending`, `in_progress`, or `completed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// The relative importance of a plan entry (ACP v1 `PlanEntryPriority`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEntryPriority {
+    High,
+    Medium,
+    Low,
+}
+
+/// One entry in a plan update (ACP v1 `plan` entries array):
+/// `content` is the entry text, `priority` and `status` are required.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub priority: PlanEntryPriority,
+    pub status: PlanEntryStatus,
 }
 
 impl AcpSessionUpdate {
