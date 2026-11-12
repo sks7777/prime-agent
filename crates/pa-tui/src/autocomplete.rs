@@ -1042,7 +1042,6 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                 );
             }
         }
-        }
         let path_prefix = extract_path_prefix(before, true).unwrap_or_default();
         apply_file_completion(lines, cursor_line, cursor_col, item, &path_prefix)
     }
