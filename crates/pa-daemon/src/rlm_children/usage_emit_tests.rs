@@ -49,6 +49,7 @@ fn record_with_file(child_id: &str, session_file: &Path) -> Arc<Mutex<ChildRecor
         session_id: None,
         session_dir: String::new(),
         model: String::new(),
+        thinking_level: String::new(),
         label: "child".to_string(),
         started_at_ms: 0,
         run: RunState::running(),

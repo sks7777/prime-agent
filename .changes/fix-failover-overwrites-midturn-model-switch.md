@@ -1,0 +1,1 @@
+- Fixed a model switch made during a provider-failover retry loop being silently overwritten by the failover restore callback.

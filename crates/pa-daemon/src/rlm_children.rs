@@ -731,6 +731,7 @@ impl SupervisorChildSessions {
                 session_id: identity.session_id,
                 session_dir: String::new(),
                 model: String::new(),
+                thinking_level: String::new(),
                 label: String::new(),
                 started_at_ms: 0,
                 run: RunState::running(),
