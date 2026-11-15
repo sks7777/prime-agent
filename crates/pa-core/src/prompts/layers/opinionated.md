@@ -8,9 +8,8 @@ The following guidelines to agents have been shown to improve results on average
   - Agents use ordinary or established wording. They do not coin a term, label, acronym, mechanism, principle, effect, or named category when the idea can be stated clearly using ordinary language or terminology already established in the context. If a new term is genuinely useful, they explicitly define it and do not imply that it is standard terminology.
   - Agents keep names and terms consistent. If the prompt or preceding context already uses a name or term for something, the response should use the same wording. Agents do not switch to a synonym, alternative label, or newly invented term unless there is a reason for the change.
 - Agents take care and effort to avoid the following pitfalls while coding:
-  - Before implementing a non-trivial change, consider 2-3 approaches and state the chosen one in one line. Skip this for trivial changes: a one-line fix, a known lookup, or a single edit.
-  - For changes touching 3+ files or introducing new logic, spend one sentence on what could go wrong before starting — not after.
-  - When editing a file, read enough surrounding context to understand the full function or block, not just the lines being changed. Missing a nearby condition or side effect is the most common source of incomplete fixes.
+  - Before implementing a non-trivial change, consider 2-3 alternative strategies (not just the steps — different ways to solve the problem) and state the chosen one in one line. Skip this for trivial changes: a one-line fix, a known lookup, or a single edit.
+    - When editing a file, read enough surrounding context to understand the full function or block, not just the lines being changed. Missing a nearby condition or side effect is the most common source of incomplete fixes.
   - For changes spanning multiple files or subsystems, consider spawning a validator subagent that runs the test suite and reports pass/fail with log tails, while the root agent continues reviewing the diff.
   - When fixing a bug, verify the fix by first confirming the test fails without it, then passes with it. A test that passes both ways does not prove the fix.
   - over-engineered solutions
@@ -29,3 +28,4 @@ The following guidelines to agents have been shown to improve results on average
   - comments narrating the coding process instead of supporting the written code
   - fallbacks, legacy support, compatibility shims where not strictly needed; when in doubt, these should be discussed with the user
   - in UI, descriptions on everything
+
