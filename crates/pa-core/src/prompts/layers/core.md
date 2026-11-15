@@ -179,6 +179,12 @@ prime-agent has support for programmatic tools that are defined in the MCP forma
 - `mcp.search_tools(query: str, connection_id: str | None = None, limit: int = 20) -> dict`: search live tool names/descriptions and report the search scope
 - `mcp.describe_tool(connection_id: str, tool: str) -> dict`: one live tool's name, description, and inputSchema
 
+## BB Subagents
+
+Explicit control for RLM subagents surfaced as real bb child threads ("mirror threads"). Since PRIME-24 a plain `rlm.spawn` inside bb mirrors automatically; use this skill for a custom thread title or against a pre-PRIME-24 host.
+
+- `bb_subagents.spawn_mirror(task: str, name: str, *, model: str | None = None, thinking: str | None = None, title: str | None = None) -> dict`: spawn an RLM subagent and a visible bb mirror thread that drives it; the child keeps running as a daemon-hosted RLM session while the mirror thread streams its live transcript
+
 ## Skills
 
 prime-agent provides multiple executable skills, described by their SKILL.md and executable code. A skill's module can be inspected with `help(<skill>)` or `dir(<skill>)`, and the callable with `inspect.signature(<skill>.<function>)`, if information is missing. The executable code is always pre-imported in the REPL as a programmatic tool, and a callable skill module can be called directly (`await <skill>(...)`).
