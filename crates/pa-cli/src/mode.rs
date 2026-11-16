@@ -119,6 +119,9 @@ pub struct RunOptions {
     pub file_args: Vec<String>,
     pub daemon_socket: Option<String>,
     pub list_models: Option<Option<String>>,
+    /// `model list --acp`: emit the ACP bridge format (`provider/model - name (provider)`)
+    /// instead of the human-readable table, so the bb ACP provider bridge can parse models.
+    pub list_models_acp: bool,
     /// The combined first prompt (stdin + @file text + first message).
     pub initial_message: Option<String>,
     /// The `@file` image attachments for the initial prompt; only the

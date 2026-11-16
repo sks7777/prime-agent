@@ -1263,6 +1263,7 @@ mod tests {
             file_args: Vec::new(),
             daemon_socket: None,
             list_models: None,
+            list_models_acp: false,
             initial_message: None,
             initial_images: Vec::new(),
             verbose: false,
