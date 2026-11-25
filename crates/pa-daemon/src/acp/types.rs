@@ -147,6 +147,7 @@ pub struct AcpStopReasonResponse {
 #[serde(tag = "sessionUpdate")]
 pub enum AcpSessionUpdate {
     /// A user message of a replayed conversation (`session/load`).
+    #[allow(dead_code)] // session/load replay path not yet wired (PRIME-53)
     #[serde(rename = "user_message_chunk")]
     UserMessageChunk { content: TextBlock },
     /// A streaming chunk of the assistant's visible answer.
@@ -379,6 +380,7 @@ pub struct AcpPromptSplit {
 /// or a merged wrapper+text block (some clients send them in one block).
 /// The marker probe searches `rest_texts[0]` so a leading wrapper cannot
 /// hide it.
+#[allow(dead_code)] // session/load prompt-block split (PRIME-53 scaffolding)
 pub fn split_acp_prompt_blocks(prompt: &[Value]) -> AcpPromptSplit {
     let mut instruction_texts: Vec<String> = Vec::new();
     let mut rest_texts: Vec<String> = Vec::new();

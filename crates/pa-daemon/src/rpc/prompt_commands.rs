@@ -135,7 +135,12 @@ async fn run_session_command(
         // (the direct `compact` handler flushes early).
     }
     let mode_before = if matches!(&*command.name, "ask" | "plan" | "code" | "debug" | "exit") {
-        engine.session_mode.lock().ok().and_then(|s| s.mode).map(|m| m.label().to_string())
+        engine
+            .session_mode
+            .lock()
+            .ok()
+            .and_then(|s| s.mode)
+            .map(|m| m.label().to_string())
     } else {
         None
     };
@@ -186,7 +191,12 @@ async fn run_session_command(
         });
     }
     let mode_after = if matches!(&*command.name, "ask" | "plan" | "code" | "debug" | "exit") {
-        engine.session_mode.lock().ok().and_then(|s| s.mode).map(|m| m.label().to_string())
+        engine
+            .session_mode
+            .lock()
+            .ok()
+            .and_then(|s| s.mode)
+            .map(|m| m.label().to_string())
     } else {
         None
     };

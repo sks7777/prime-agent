@@ -1510,7 +1510,6 @@ impl SessionEngine for AgentSessionEngine {
                         object.insert("type".to_string(), json!("image"));
                     }
                     content.push(block);
-
                 }
                 EngineEvent::UserMessage(json!({
                     "role": "user",

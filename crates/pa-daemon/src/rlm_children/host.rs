@@ -201,6 +201,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     emit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     last_emitted_status: None,
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                    waiting_mirror_admission: false,
+                    auto_mirror_thread: false,
+                    mirror_claim_nonce: None,
+                    mirror_admission_waker: None,
+                    mirror_wait_settled: false,
                 };
                 let record = Arc::new(Mutex::new(record));
                 this.children.lock().await.push(Arc::clone(&record));
@@ -324,6 +329,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 name,
                 session_dir: created.session_dir,
                 model,
+                mirror_claim_nonce: None,
             })
         })
     }
@@ -498,6 +504,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                                     label: None,
                                     last_activity_at: Some(deleted.started_at_ms),
                                     activity_stale_ms: None,
+                                    waiting_mirror_admission: None,
+                                    auto_mirror_thread: None,
                                 },
                                 outcome: Some("deleted"),
                             });

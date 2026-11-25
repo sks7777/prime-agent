@@ -515,6 +515,26 @@ impl SupervisorChildSessionsInner {
                 .map(|record| Arc::new(Mutex::new(record))),
         );
     }
+
+    /// Fire a deferred-admission mirror child's waker (PRIME-11 happy
+    /// path). Returns `false` when the child is not found or already
+    /// settled.
+    pub(super) async fn resolve_mirror_admission(&self, child_id: &str) -> bool {
+        let record = match self.find_record(child_id).await {
+            Some(record) => record,
+            None => return false,
+        };
+        let mut record = record.lock().await;
+        if !record.waiting_mirror_admission || record.mirror_wait_settled {
+            return false;
+        }
+        record.mirror_wait_settled = true;
+        record.waiting_mirror_admission = false;
+        if let Some(waker) = record.mirror_admission_waker.take() {
+            let _ = waker.send(());
+        }
+        true
+    }
 }
 
 /// One parent file's non-deleted ledger edges as settled registry rows
@@ -621,6 +641,11 @@ fn ledger_child_records(
             emit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             last_emitted_status: None,
             rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            waiting_mirror_admission: false,
+            auto_mirror_thread: false,
+            mirror_claim_nonce: None,
+            mirror_admission_waker: None,
+            mirror_wait_settled: false,
         });
     }
     records

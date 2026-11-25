@@ -214,6 +214,7 @@ pub fn remove_rlm_mirror_claim(nonce: &str, agent_dir: &Path) {
 
 /// Resolve the claim a mirror marker points at. Stale claims return
 /// `None`. The caller consumes the claim after a successful rebind.
+#[allow(dead_code)] // PRIME-24 mirror claim reader: test-only until rebind wires it
 pub(crate) fn read_rlm_mirror_claim(nonce: &str, agent_dir: &Path) -> Option<RlmMirrorClaim> {
     let path = mirror_claims_dir(agent_dir).join(format!("{nonce}.json"));
     let content = std::fs::read_to_string(&path).ok()?;
