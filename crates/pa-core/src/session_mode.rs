@@ -507,25 +507,86 @@ static BLOCKED_PYTHON_PATTERNS: &[&str] = &[
     r"\bsubprocess\s*\.\s*(?:run|Popen|call|check_output|check_call|getoutput|getstatusoutput)\s*\(",
     // shutil: prefix form only
     r"\bshutil\s*\.\s*(?:rmtree|copy|move|copytree|copyfile|copyfileobj|make_archive)\s*\(",
-    // open() with write/append mode — file modification
-    r#"\bopen\s*\([^)]*['"][wa+]['"]"#,
-    // pathlib + file object write methods
-    r"\.write\s*\(",
+];
+
+/// File-write patterns that capture a string-literal path (capture group 1).
+/// Each match is checked against [`is_plan_file_path`] / [`is_tmp_path`];
+/// writes to plan files and tmp paths are allowed, all others blocked.
+static BLOCKED_PYTHON_FILE_WRITE_PATTERNS: &[&str] = &[
+    // open('path', 'w'|'a'|'w+'|'a+')
+    r#"\bopen\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"][wa+]+['"]"#,
+    // Path('path').write_text(...)
+    r#"Path\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*write_text\s*\("#,
+    // Path('path').write_bytes(...)
+    r#"Path\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.\s*write_bytes\s*\("#,
+];
+
+/// Catch-all file-write patterns that are always blocked because the target
+/// path cannot be verified: `open()` with a non-literal first argument, and
+/// `.write_text()` / `.write_bytes()` not on an inline `Path('literal')` call.
+static BLOCKED_PYTHON_CATCHALL_FILE_WRITE_PATTERNS: &[&str] = &[
+    // open(non_literal, 'w'|'a'|'w+'|'a+') — first arg is not a quoted string
+    r#"\bopen\s*\(\s*(?!['"])[^,)]*\s*,\s*['"][wa+]+['"]"#,
+    // .write_text() — catches Path(var).write_text(), p.write_text(), etc.
     r"\.write_text\s*\(",
+    // .write_bytes() — same
     r"\.write_bytes\s*\(",
 ];
 
 /// Check `IPython` code for dangerous operations in plan mode.
 /// Returns a description of the first violation, or `None` if clean.
+///
+/// Always-blocked patterns (subprocess, os.system, edit bypass, shutil, etc.)
+/// are checked first. Literal file-write patterns (`open('path', 'w')`,
+/// `Path('path').write_text/bytes(...)`) are path-aware: writes to plan files
+/// ([`is_plan_file_path`]) and tmp paths ([`is_tmp_path`]) are allowed, matching
+/// the `edit` and `bash` tool behavior in plan mode. Catch-all patterns block
+/// non-literal `open()` paths and any `.write_text()` / `.write_bytes()` not on
+/// an inline `Path('literal')` call. File-object `.write()` is allowed
+/// unconditionally because `open()` is the gate.
 #[must_use]
 #[allow(clippy::missing_panics_doc)]
 pub fn check_dangerous_ipython(code: &str) -> Option<String> {
+    // 1. Always-blocked: subprocess, os.system, edit bypass, shutil, etc.
     for pattern in BLOCKED_PYTHON_PATTERNS {
         let re = Regex::new(pattern).expect("blocked python pattern regex");
         if re.is_match(code).unwrap_or(false) {
             return Some(format!(
                 "Blocked pattern: {pattern}. Switch to /code with /exit then /code to implement."
             ));
+        }
+    }
+    // 2. Literal file writes: check each captured path against plan/tmp allowlist.
+    //    Collect match byte ranges so we can exclude them from the catch-all.
+    let mut allowed_spans: Vec<(usize, usize)> = Vec::new();
+    for pattern in BLOCKED_PYTHON_FILE_WRITE_PATTERNS {
+        let re = Regex::new(pattern).expect("file write pattern regex");
+        for caps in re.captures_iter(code).flatten() {
+            let path = caps.get(1).map_or("", |m| m.as_str());
+            if is_plan_file_path(path) || is_tmp_path(path) {
+                let full = caps.get(0).expect("capture group 0 exists");
+                allowed_spans.push((full.start(), full.end()));
+                continue;
+            }
+            return Some(format!(
+                "Blocked file write to non-plan path: {path}. Switch to /code with /exit then /code to implement."
+            ));
+        }
+    }
+    // 3. Catch-all: non-literal open(), and .write_text() / .write_bytes() not
+    //    already covered by a literal Path('plan') match.
+    for pattern in BLOCKED_PYTHON_CATCHALL_FILE_WRITE_PATTERNS {
+        let re = Regex::new(pattern).expect("catch-all file write pattern regex");
+        for m in re.find_iter(code).flatten() {
+            if allowed_spans
+                .iter()
+                .any(|&(s, e)| m.start() >= s && m.end() <= e)
+            {
+                continue;
+            }
+            return Some(
+                "Blocked file write with non-literal or unverified path. Switch to /code with /exit then /code to implement.".to_string(),
+            );
         }
     }
     None
@@ -857,22 +918,26 @@ mod tests {
 
     #[test]
     fn ipython_blocks_file_writes_primer8() {
-        // PRIMER-8: file writes via open() in write/append mode
+        // Non-plan file writes via open() in write/append mode — blocked
         assert!(check_dangerous_ipython("open('file', 'w').write('x')").is_some());
         assert!(check_dangerous_ipython("open('file', 'a').write('x')").is_some());
         assert!(check_dangerous_ipython("open('file', 'w+').write('x')").is_some());
-        // pathlib write methods
+        // Non-plan pathlib write methods — blocked
         assert!(check_dangerous_ipython("Path('f').write_text('x')").is_some());
         assert!(check_dangerous_ipython("Path('f').write_bytes(b'x')").is_some());
-        // file object .write()
-        assert!(check_dangerous_ipython("f.write('data')").is_some());
-        // shutil destructive (prefix form only)
+        // Catch-all: non-literal Path and multiline .write_text/.write_bytes — blocked
+        assert!(check_dangerous_ipython("Path(var).write_text('x')").is_some());
+        assert!(check_dangerous_ipython("p.write_text('x')").is_some());
+        assert!(check_dangerous_ipython("p.write_bytes(b'x')").is_some());
+        // shutil destructive (prefix form only) — always blocked
         assert!(check_dangerous_ipython("shutil.rmtree('x')").is_some());
         assert!(check_dangerous_ipython("shutil.copy('a', 'b')").is_some());
         assert!(check_dangerous_ipython("shutil.make_archive('x', 'zip', '.')").is_some());
-        // subprocess (prefix form only)
+        // subprocess (prefix form only) — always blocked
         assert!(check_dangerous_ipython("subprocess.run(['ls'])").is_some());
         assert!(check_dangerous_ipython("subprocess.getoutput('ls')").is_some());
+        // Non-literal open() — blocked (cannot verify target)
+        assert!(check_dangerous_ipython("open(path, 'w')").is_some());
         // read still OK
         assert!(check_dangerous_ipython("open('file').read()").is_none());
         assert!(check_dangerous_ipython("Path('f').read_text()").is_none());
@@ -880,6 +945,32 @@ mod tests {
         assert!(check_dangerous_ipython("import subprocess").is_none());
         assert!(check_dangerous_ipython("from shutil import rmtree").is_none());
         assert!(check_dangerous_ipython("run(['ls'])").is_none());
+        // file object .write() — allowed (open() is the gate)
+        assert!(check_dangerous_ipython("f.write('data')").is_none());
+        assert!(check_dangerous_ipython("sys.stdout.write('data')").is_none());
+    }
+
+    #[test]
+    fn ipython_allows_plan_and_tmp_file_writes() {
+        // Plan files — allowed (matching edit and bash tool behavior)
+        assert!(check_dangerous_ipython("open('PLAN.md', 'w').write('plan')").is_none());
+        assert!(check_dangerous_ipython("open('PLAN-foo.md', 'w')").is_none());
+        assert!(check_dangerous_ipython("open('plans/2025-01-15_test.md', 'w')").is_none());
+        // Tmp paths — allowed
+        assert!(check_dangerous_ipython("open('/tmp/scratch.md', 'w')").is_none());
+        assert!(check_dangerous_ipython("open('/private/tmp/x.md', 'w')").is_none());
+        // Path write methods to plan files — allowed
+        assert!(check_dangerous_ipython("Path('PLAN.md').write_text('plan')").is_none());
+        assert!(check_dangerous_ipython("Path('/tmp/scratch.md').write_bytes(b'x')").is_none());
+        // Mixed: plan Path write + non-plan write in same code — non-plan blocks
+        assert!(
+            check_dangerous_ipython("Path('PLAN.md').write_text('x'); open('f', 'w')").is_some()
+        );
+        // Path traversal — blocked even for plan filename
+        assert!(check_dangerous_ipython("open('../PLAN.md', 'w')").is_some());
+        // Non-plan paths — still blocked
+        assert!(check_dangerous_ipython("open('src/main.rs', 'w')").is_some());
+        assert!(check_dangerous_ipython("Path('src/main.rs').write_text('x')").is_some());
     }
 
     #[test]
