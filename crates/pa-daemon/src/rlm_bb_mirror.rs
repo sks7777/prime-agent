@@ -392,7 +392,7 @@ pub async fn spawn_bb_mirror_thread(options: BbMirrorSpawnOptions) -> Result<BbM
         &options.project_id,
         "--parent-self",
         "--provider",
-        "acp-prime-agent",
+        "acp-prime-agent-rust",
         "--title",
         &options.title,
         "--prompt-file",
