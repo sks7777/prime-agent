@@ -306,6 +306,8 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
+            temperature: None,
+            bb_mirror: None,
             factory: None,
         })
         .await
@@ -627,6 +629,8 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
+            temperature: None,
+            bb_mirror: None,
             factory: None,
         })
         .await

@@ -24,6 +24,7 @@ fn prompt_images_ride_the_user_message_content() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -126,6 +127,7 @@ fn assistant_updates_stream_live_while_the_turn_runs() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -143,6 +145,7 @@ fn assistant_updates_stream_live_while_the_turn_runs() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -202,6 +205,7 @@ fn agent_engine_streams_updates_and_final_message() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -218,6 +222,7 @@ fn agent_engine_streams_updates_and_final_message() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -269,6 +274,7 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -305,6 +311,7 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {

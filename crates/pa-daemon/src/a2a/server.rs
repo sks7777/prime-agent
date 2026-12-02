@@ -817,6 +817,7 @@ fn prompt_command(session: &str, text: String, admission_id: String) -> DaemonCo
         active_session_id: session.to_string(),
         message: text,
         input: PromptInput {
+            resume_pending_user_message: None,
             content: None,
             images: None,
             // A follow-up never joins a run already going (another client's

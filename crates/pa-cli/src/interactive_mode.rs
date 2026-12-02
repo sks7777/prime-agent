@@ -499,6 +499,7 @@ fn build_tui_options(
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,
         },
+        session_mode: config.session_mode.clone(),
         no_session: options.session.no_session,
         session,
         initial_message: options.initial_message.clone(),

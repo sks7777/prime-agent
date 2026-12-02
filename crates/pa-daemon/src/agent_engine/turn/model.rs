@@ -23,6 +23,7 @@ impl AgentSessionEngine {
             model: pa_types::ai::Model,
             thinking_level: pa_agent::types::ThinkingLevel,
             session_restored: bool,
+            backup_model: pa_types::ai::Model,
         }
         let model = match self.resolve_model() {
             Ok(model) => model,
@@ -225,6 +226,7 @@ impl AgentSessionEngine {
             let agent_weak = std::sync::Arc::downgrade(&agent);
             let core = core.clone();
             let persistence = persistence.clone();
+            let provider_target = std::sync::Arc::clone(&self.provider_target);
             agent
                 .subscribe(move |event, _signal| {
                     let primary_state = primary_state.clone();
@@ -232,6 +234,7 @@ impl AgentSessionEngine {
                     let agent_weak = agent_weak.clone();
                     let core = core.clone();
                     let persistence = persistence.clone();
+                    let provider_target = provider_target.clone();
                     Box::pin(async move {
                         let pa_agent::types::AgentEvent::MessageEnd {
                             message:
@@ -259,6 +262,17 @@ impl AgentSessionEngine {
                         let Some(agent) = agent_weak.upgrade() else {
                             return Ok(());
                         };
+                        // Guard: skip the restore when the user switched
+                        // models mid-turn (the live `provider_target` no
+                        // longer matches the backup the failover installed).
+                        let current = provider_target
+                            .read()
+                            .expect("provider target lock")
+                            .as_ref()
+                            .map(|t| t.model.clone());
+                        if current.as_ref() != Some(&primary.backup_model) {
+                            return Ok(());
+                        }
                         let model = json_round_trip(&primary.model)
                             .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
                         agent
@@ -309,10 +323,23 @@ impl AgentSessionEngine {
                     model: primary_model,
                     thinking_level,
                     session_restored,
+                    backup_model,
                 }) = primary
                 else {
                     return Ok(None);
                 };
+                // Guard: skip the restore when the user switched
+                // models mid-turn (the live `provider_target` no
+                // longer matches the backup the failover installed).
+                let current = self
+                    .provider_target
+                    .read()
+                    .expect("provider target lock")
+                    .as_ref()
+                    .map(|t| t.model.clone());
+                if current.as_ref() != Some(&backup_model) {
+                    return Ok(None);
+                }
                 let agent_model = json_round_trip(&primary_model)
                     .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
                 {
@@ -538,16 +565,32 @@ impl AgentSessionEngine {
                         let mut primary = primary_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // The primary is the model serving the turn when
+                        // the failover switch fires: read the live
+                        // `provider_target` (it reflects a mid-turn
+                        // `set_model`) rather than the stale `model`
+                        // local resolved at the turn's start.
+                        let serving_model = self
+                            .provider_target
+                            .read()
+                            .expect("provider target lock")
+                            .as_ref()
+                            .expect("provider target set during turn")
+                            .model
+                            .clone();
+                        let backup = next.clone();
                         // Capture the primary state once (TS `_backupModel`), restored when the
                         // successful backup response arrives.
                         if primary.is_none() {
                             *primary = Some(FailoverPrimary {
-                                model: model.clone(),
+                                model: serving_model,
                                 thinking_level: map_thinking_level(self.effective_thinking()),
                                 session_restored: false,
+                                backup_model: backup,
                             });
                         } else if let Some(primary) = primary.as_mut() {
                             primary.session_restored = false;
+                            primary.backup_model = backup;
                         }
                     }
                     let next = next.clone();

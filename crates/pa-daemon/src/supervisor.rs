@@ -62,9 +62,11 @@ pub(crate) use routing::{
 };
 
 // Called only by the supervision sibling module and in-file tests; lib-target unused.
-pub(crate) use worker_lifecycle::RosterFamilySeedOwner;
 #[allow(unused_imports)]
 use worker_lifecycle::{probe_worker_socket, worker_connect_deadline};
+
+// The sessions sibling resolves the launched worker's client ownership.
+pub(crate) use worker_lifecycle::RosterFamilySeedOwner;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -447,6 +449,29 @@ impl Supervisor {
         // the handlers synchronously here — before the boot passes and their first await —
         // so no signal can land with the default disposition still active.
         tokio::spawn(crate::signal_drain::install(Arc::clone(&self)));
+
+        // Orphan sweep: passivates workers whose ACP connection was
+        // reaped (bb host-daemon idle-reap) but whose process stayed
+        // alive holding a session file lease. The worker-driven
+        // passivation path never fires for orphans (no client to send
+        // `WorkerIdlePassivation` through), so the supervisor sweeps
+        // periodically.
+        {
+            let supervisor = Arc::clone(&self);
+            tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(300);
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if supervisor
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    supervisor.passivate_orphaned_workers().await;
+                }
+            });
+        }
 
         // The boot reap (the operator's same-socket predecessor rule): leftover workers of a
         // dead predecessor — alive, still holding their session leases — die here, and a

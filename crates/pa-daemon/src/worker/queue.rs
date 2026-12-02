@@ -163,6 +163,9 @@ pub(crate) struct QueuedItem {
     /// Membership of the one-shot forced steering batch: armed items co-deliver as
     /// one batched turn even under "one-at-a-time". Never journaled.
     pub(crate) forced_batch: bool,
+    /// Resume the dangling same-text user turn instead of appending a
+    /// duplicate (PRIME-55). Set by prompt-recovery re-issue.
+    pub(crate) resume_pending_user_message: Option<bool>,
 }
 
 /// Parse the wire `images` array: entries without payload data or a
@@ -394,6 +397,7 @@ pub(crate) fn restore_queue_snapshot(
                         .flatten()
                 });
                 QueuedItem {
+                    resume_pending_user_message: None,
                     preview: record.preview,
                     message: record.message,
                     priority: record.priority.unwrap_or_else(|| {
@@ -411,7 +415,7 @@ pub(crate) fn restore_queue_snapshot(
                     done: None,
                     queue_visible: record.queue_visible,
                     policy,
-                    forced_batch: record.forced_batch,
+                    forced_batch: false,
                 }
             })
             .collect()
@@ -436,6 +440,7 @@ pub(crate) fn admit_autonomous_follow_up(
     {
         let mut core = core.lock().unwrap();
         core.follow_up.push_back(QueuedItem {
+            resume_pending_user_message: None,
             priority: QueuePriority::Background,
             preview: None,
             message: text,
@@ -479,6 +484,7 @@ pub(crate) fn admit_goal_follow_up(
     {
         let mut core = core.lock().unwrap();
         let item = QueuedItem {
+            resume_pending_user_message: None,
             priority: QueuePriority::Background,
             preview: None,
             message: follow_up.request.message,
@@ -544,6 +550,7 @@ pub(crate) fn admit_kernel_notice(
     };
     {
         core_guard.steering.push_back(QueuedItem {
+            resume_pending_user_message: None,
             priority: QueuePriority::Background,
             // The queue strip's labeled preview (TS `previewLabel`).
             preview: Some(format!("{preview_label}: {content}")),
@@ -765,6 +772,7 @@ pub(crate) fn admit_inbox_notice_locked(
             Lane::FollowUp => &mut core_guard.follow_up,
         };
         lane_queue.push_back(QueuedItem {
+            resume_pending_user_message: None,
             priority: QueuePriority::Background,
             preview: Some(preview),
             message: text,
@@ -1005,6 +1013,7 @@ pub(crate) fn admit_inbox_reminder(
             .follow_up
             .retain(|item| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY));
         core_guard.steering.push_back(QueuedItem {
+            resume_pending_user_message: None,
             priority: QueuePriority::Background,
             preview: Some("Inbox reminder".to_string()),
             message,

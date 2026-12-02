@@ -326,6 +326,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         daemon_socket: parsed.daemon_socket.clone(),
         a2a: parsed.a2a.clone(),
         list_models: parsed.list_models,
+        list_models_acp: parsed.list_models_acp,
         verbose: parsed.verbose,
         offline: parsed.offline,
         agents_view_requested: public_command.explicit_agents_view,

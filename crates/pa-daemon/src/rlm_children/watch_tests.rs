@@ -3653,6 +3653,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         session_id: Some("child-file".to_string()),
         session_dir: "/tmp".to_string(),
         model: String::new(),
+        thinking_level: String::new(),
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::admitted(),
@@ -3673,6 +3674,11 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         session_file: None,
         last_emitted_status: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     };
     // A running child that goes unreachable is the error class.
     assert!(super::lifecycle::should_mark_error(&base()));
@@ -3721,6 +3727,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         session_id: Some("child-file".to_string()),
         session_dir: "/tmp".to_string(),
         model: String::new(),
+        thinking_level: String::new(),
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::admitted(),
@@ -3749,6 +3756,11 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         ),
         last_emitted_status: None,
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     let claimed = sessions
         .inner

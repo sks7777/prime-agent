@@ -1274,6 +1274,14 @@ impl AgentSessionEngine {
                 wiring.binding = self.kernel_cron_binding().or(wiring.binding);
                 wiring
             }),
+            session_mode: self.config.session_mode.or_else(|| {
+                self.create_resources
+                    .read()
+                    .expect("create resources lock")
+                    .session_mode
+                    .as_deref()
+                    .and_then(pa_core::session_mode::SessionMode::from_flag)
+            }),
         })
         .await
         .inspect(|engine| {

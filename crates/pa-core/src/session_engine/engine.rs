@@ -130,6 +130,8 @@ pub struct SessionEngineConfig {
     /// request ids on the wire).
     pub semantic_edges: Option<super::semantic_edges::SemanticEdgeIdentity>,
     pub on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    /// Initial plan-code mode from the `--plan-code` CLI flag.
+    pub session_mode: Option<crate::session_mode::SessionMode>,
 }
 
 pub struct SessionEngine {
@@ -171,6 +173,8 @@ pub struct SessionEngine {
     /// loops the graph and keeps a dropped session's kernel process alive
     /// until the process exits.
     pub(crate) provisioner: std::sync::Arc<crate::kernel::provisioner::IpythonKernelProvisioner>,
+    /// `Plan-code` mode state (shared with the `before_tool_call` hook).
+    pub session_mode: std::sync::Arc<std::sync::Mutex<crate::session_mode::SessionModeState>>,
 }
 
 /// Everything the session's system prompt is built from except the
@@ -218,6 +222,8 @@ impl SystemPromptInputs {
                 refine_child: self.refine_child,
                 daemonless: self.daemonless,
                 can_spawn: self.can_spawn,
+                inside_bb: None,
+                session_mode: None,
             },
         );
         (system_prompt, model_prompts.errors)
@@ -985,6 +991,24 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // `refine.status` answers from the session's own flight counter: the
     // same Arc every refinement run holds its flight guard on.
     turn_boundary.bind_refinements_in_flight(session.refinements_in_flight.clone());
+
+    // Plan-code mode: shared state + the before-tool-call gate.
+    let session_mode = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::session_mode::SessionModeState::default(),
+    ));
+    if let Some(initial_mode) = config.session_mode {
+        session_mode
+            .lock()
+            .expect("plan-code state lock")
+            .enter(initial_mode);
+    }
+    let session_mode_for_hook = std::sync::Arc::clone(&session_mode);
+    agent.set_before_tool_call(Some(crate::session_mode::session_mode_before_tool_call(
+        session_mode_for_hook,
+    )));
+    let _session_mode_saved_tools =
+        std::sync::Arc::new(std::sync::Mutex::new(active_tool_names.clone()));
+
     turn_boundary.bind(super::turn_boundary::TurnBoundaryRuntime {
         agent,
         session: wiring.session.clone(),
@@ -1063,6 +1087,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         factory_host,
         rlm_progress_notes: Arc::clone(&wiring.rlm.notes),
         provisioner,
+        session_mode,
     })
 }
 

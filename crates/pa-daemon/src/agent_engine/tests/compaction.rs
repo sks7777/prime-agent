@@ -182,28 +182,23 @@ fn threshold_compaction_stays_on_the_session_provider_after_a_resolution_drift()
         .unwrap();
     };
     let new_engine = || {
-        let engine = std::sync::Arc::new(
-            AgentSessionEngine::new(AgentEngineConfig {
-                cwd: dir.path().to_path_buf(),
-                agent_dir: agent_dir.clone(),
-                provider: None,
-                model: None,
-                api_key: None,
-                thinking: None,
-                session_dir: None,
-                session_file: None,
-                faux_script: None,
-                supervisor_link: None,
-                telemetry_disabled: None,
-                cron_store: None,
-                queued_steering_probe: None,
-            })
-            .unwrap(),
-        );
-        // The worker registers the engine's own arc: the live-auth
-        // resolver upgrades it per provider call.
-        engine.register_arc();
-        engine
+        AgentSessionEngine::new(AgentEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir: agent_dir.clone(),
+            provider: None,
+            model: None,
+            api_key: None,
+            thinking: None,
+            session_dir: None,
+            session_file: None,
+            faux_script: None,
+            supervisor_link: None,
+            telemetry_disabled: None,
+            cron_store: None,
+            queued_steering_probe: None,
+            session_mode: None,
+        })
+        .unwrap()
     };
     write_settings("faux", "faux-1", 1);
     let probe = new_engine();
@@ -347,28 +342,23 @@ fn retire_clears_the_provider_target_for_the_replacement_build() {
         .unwrap();
     };
     let new_engine = || {
-        let engine = std::sync::Arc::new(
-            AgentSessionEngine::new(AgentEngineConfig {
-                cwd: dir.path().to_path_buf(),
-                agent_dir: agent_dir.clone(),
-                provider: None,
-                model: None,
-                api_key: None,
-                thinking: None,
-                session_dir: None,
-                session_file: None,
-                faux_script: None,
-                supervisor_link: None,
-                telemetry_disabled: None,
-                cron_store: None,
-                queued_steering_probe: None,
-            })
-            .unwrap(),
-        );
-        // The worker registers the engine's own arc: the live-auth
-        // resolver upgrades it per provider call.
-        engine.register_arc();
-        engine
+        AgentSessionEngine::new(AgentEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir: agent_dir.clone(),
+            provider: None,
+            model: None,
+            api_key: None,
+            thinking: None,
+            session_dir: None,
+            session_file: None,
+            faux_script: None,
+            supervisor_link: None,
+            telemetry_disabled: None,
+            cron_store: None,
+            queued_steering_probe: None,
+            session_mode: None,
+        })
+        .unwrap()
     };
     write_settings("faux", "faux-1");
     let engine = new_engine();
@@ -738,6 +728,7 @@ fn requested_compaction_skip_records_the_durable_outcome_row() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -910,6 +901,7 @@ fn threshold_below_the_headroom_stays_silent() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -926,6 +918,7 @@ fn threshold_below_the_headroom_stays_silent() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {

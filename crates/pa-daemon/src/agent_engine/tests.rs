@@ -41,6 +41,7 @@ fn bare_engine(dir: &std::path::Path) -> AgentSessionEngine {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap()
 }
@@ -111,6 +112,7 @@ pub(crate) fn faux_engine_with_settings(
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -161,6 +163,7 @@ pub(crate) fn admit(engine: &AgentSessionEngine, message: String, events: &mut V
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -235,6 +238,7 @@ pub(crate) fn admit_aborting_at_compaction_start(
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -246,6 +250,54 @@ pub(crate) fn admit_aborting_at_compaction_start(
         },
     );
     events
+}
+
+/// Run a prompt in a background thread, sharing events via an Arc<Mutex>.
+pub(crate) fn admit_threaded(
+    engine: &std::sync::Arc<AgentSessionEngine>,
+    message: String,
+    events: std::sync::Arc<std::sync::Mutex<Vec<EngineEvent>>>,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let engine = std::sync::Arc::clone(engine);
+    std::thread::spawn(move || {
+        engine.run_prompt(
+            0,
+            PromptRequest {
+                batch: Vec::new(),
+                images: Vec::new(),
+                message,
+                source: "user".to_string(),
+                agent_message_id: None,
+                custom_message: None,
+                resume_pending_user_message: None,
+            },
+            &|| false,
+            &mut |event| {
+                if matches!(event, EngineEvent::CompactionStart { .. }) {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+                true
+            },
+        );
+    })
+}
+
+/// Wait until the parked admission's compaction started (deadline-bounded).
+pub(crate) fn wait_for_compaction_start(started: &std::sync::atomic::AtomicBool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the auto compaction never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 }
 
 /// The aborted `compaction_end` event: `aborted` with no
@@ -322,6 +374,7 @@ fn run_prompts(
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -338,6 +391,7 @@ fn run_prompts(
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {

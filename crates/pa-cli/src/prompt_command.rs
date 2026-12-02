@@ -164,6 +164,8 @@ fn assemble_breakdown(
             refine_child: false,
             daemonless: false,
             can_spawn: true,
+            inside_bb: None,
+            session_mode: None,
         },
     );
     Ok((breakdown, model_prompts.errors))

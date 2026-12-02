@@ -2,7 +2,9 @@
 //! and prompt-block parsing. The served surface is the TS product's plus
 //! the stable `session/list` and `session/load`; other ACP-spec methods
 //! (`session/resume`, `session/read`, `session/clone`, cwd adoption) are
-//! not served.
+//! not served. Session modes (ACP v1 `session-config-options`) are served:
+//! `session/new` advertises a `mode` config option; `session/set_config_option`
+//! switches it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +47,7 @@ pub struct McpCapabilities {
 pub struct SessionCapabilities {
     pub close: CloseCapability,
     pub list: ListCapability,
+    pub fork: ForkCapability,
 }
 
 /// `{}`: present means `session/close` is served.
@@ -54,6 +57,10 @@ pub struct CloseCapability {}
 /// `{}`: present means `session/list` is served.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ListCapability {}
+
+/// `{}`: present means `session/fork` is served.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ForkCapability {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +147,7 @@ pub struct AcpStopReasonResponse {
 #[serde(tag = "sessionUpdate")]
 pub enum AcpSessionUpdate {
     /// A user message of a replayed conversation (`session/load`).
+    #[allow(dead_code)] // session/load replay path not yet wired (PRIME-53)
     #[serde(rename = "user_message_chunk")]
     UserMessageChunk { content: TextBlock },
     /// A streaming chunk of the assistant's visible answer.
@@ -178,6 +186,11 @@ pub enum AcpSessionUpdate {
         content: Option<Vec<ToolCallContent>>,
         #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<Value>,
+        /// Set when a before-tool-call hook blocked the call (e.g. Ask/Plan
+        /// mode read-only enforcement). bb distinguishes mode-blocks from
+        /// ordinary tool errors so the UI can label them distinctly.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blocked: Option<bool>,
     },
     /// Namespaced prime-agent state (compaction, quiescence, ...).
     #[serde(rename = "session_info_update")]
@@ -192,6 +205,59 @@ pub enum AcpSessionUpdate {
         #[serde(rename = "configOptions")]
         config_options: Vec<super::config_options::SessionConfigOption>,
     },
+    /// Context window usage for one completed assistant response (TS
+    /// `usage_update`): `used` is the request's context size, `size` is
+    /// the model's context window. bb maps these to the thread context
+    /// window ring and popover.
+    #[serde(rename = "usage_update")]
+    UsageUpdate { used: u64, size: u64 },
+    /// The session's plan entries (TS `plan`): the agent's current
+    /// plan with per-entry status. bb renders this as a checklist.
+    #[serde(rename = "plan")]
+    Plan { entries: Vec<PlanEntry> },
+    /// The session's available slash commands (ACP `available_commands_update`):
+    /// the builtin commands the agent recognizes. bb populates autocomplete from this.
+    #[serde(rename = "available_commands_update")]
+    AvailableCommands {
+        #[serde(rename = "availableCommands")]
+        available_commands: Vec<AvailableCommand>,
+    },
+}
+
+/// One entry in the available-commands list: a slash command the agent recognizes.
+/// The `input` object mirrors the ACP spec shape bb parses (`input.hint`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AvailableCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<AvailableCommandInput>,
+}
+
+/// The input hint for a slash command (ACP `input.hint`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AvailableCommandInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// A plan entry's lifecycle status (TS `acpPlanEntryStatus`):
+/// `pending`, `in_progress`, or `completed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEntryStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// One entry in a plan update (TS `acpPlanUpdate` entries array):
+/// `content` is the entry text, `status` is optional.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<PlanEntryStatus>,
 }
 
 impl AcpSessionUpdate {
@@ -296,6 +362,116 @@ pub fn parse_prompt_blocks(
     Ok((texts.join("\n"), images))
 }
 
+/// The split of ACP prompt blocks into instruction-wrapper text,
+/// remaining text blocks, and images.
+#[allow(dead_code)]
+pub struct AcpPromptSplit {
+    /// Leading instruction-wrapper texts, joined. Empty when absent.
+    pub instructions_text: String,
+    /// Text blocks after the instruction wrapper, in order.
+    pub rest_texts: Vec<String>,
+    /// Image blocks from the prompt.
+    pub images: Vec<ImageBlock>,
+}
+
+/// Split ACP prompt blocks into the instruction wrapper and the rest.
+///
+/// The first text block may be a whole `<system_instructions>` wrapper
+/// or a merged wrapper+text block (some clients send them in one block).
+/// The marker probe searches `rest_texts[0]` so a leading wrapper cannot
+/// hide it.
+#[allow(dead_code)] // session/load prompt-block split (PRIME-53 scaffolding)
+pub fn split_acp_prompt_blocks(prompt: &[Value]) -> AcpPromptSplit {
+    let mut instruction_texts: Vec<String> = Vec::new();
+    let mut rest_texts: Vec<String> = Vec::new();
+    let mut images: Vec<ImageBlock> = Vec::new();
+
+    for block in prompt {
+        let Some(object) = block.as_object() else {
+            continue;
+        };
+        let kind = object.get("type").and_then(Value::as_str);
+        match kind {
+            Some("text") => {
+                let Some(text) = object.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let trimmed = text.trim();
+                // A whole wrapper block.
+                if rest_texts.is_empty() && regex_safe_match_whole(trimmed) {
+                    instruction_texts.push(text.to_string());
+                    continue;
+                }
+                // A merged wrapper+text block: split it. Only attempt the
+                // split on the first text block (rest_texts empty); prior
+                // instruction blocks do not prevent splitting.
+                if rest_texts.is_empty() {
+                    if let Some((wrapper, rest)) = split_acp_instruction_prefix(trimmed) {
+                        instruction_texts.push(wrapper);
+                        rest_texts.push(rest);
+                        continue;
+                    }
+                }
+                rest_texts.push(text.to_string());
+            }
+            Some("image") => {
+                let data = object.get("data").and_then(Value::as_str);
+                let mime_type = object.get("mimeType").and_then(Value::as_str);
+                if let (Some(data), Some(mime_type)) = (data, mime_type) {
+                    images.push(ImageBlock {
+                        data: data.to_string(),
+                        mime_type: mime_type.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    AcpPromptSplit {
+        instructions_text: instruction_texts.join(
+            "
+",
+        ),
+        rest_texts,
+        images,
+    }
+}
+
+/// Check whether text is a whole `<system_instructions>` wrapper.
+fn regex_safe_match_whole(text: &str) -> bool {
+    // Manual check instead of regex: starts with <system_instructions>,
+    // ends with </system_instructions>, and the closing tag is the last
+    // non-whitespace.
+    let trimmed = text.trim();
+    if !trimmed.starts_with("<system_instructions>") {
+        return false;
+    }
+    if !trimmed.ends_with("</system_instructions>") {
+        return false;
+    }
+    // The content between tags can be anything.
+    true
+}
+
+/// Split a merged wrapper+text block: `<system_instructions>...</system_instructions>rest`.
+fn split_acp_instruction_prefix(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("<system_instructions>") {
+        return None;
+    }
+    // Find the closing tag.
+    let close_tag = "</system_instructions>";
+    let close_pos = trimmed.find(close_tag)?;
+    let after_close = close_pos + close_tag.len();
+    let wrapper = trimmed[..after_close].to_string();
+    let rest = trimmed[after_close..].trim().to_string();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((wrapper, rest))
+}
+
 /// An image block admitted into a prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageBlock {
@@ -313,8 +489,32 @@ pub struct AdmittedPrompt {
 impl AdmittedPrompt {
     pub fn parse(prompt: &[Value]) -> Result<AdmittedPrompt, PromptBlockError> {
         let (text, images) = parse_prompt_blocks(prompt)?;
+        // Strip a leading `<system_instructions>` wrapper from the
+        // admitted text. The wrapper is bb-bridge metadata (thread
+        // relocation instructions), not conversation content: storing
+        // it in the session file pollutes the LLM context window and
+        // breaks prefix caching on session resume.
+        let text = strip_leading_instructions_wrapper(&text);
         Ok(AdmittedPrompt { text, images })
     }
+}
+
+/// Strip a leading `<system_instructions>` wrapper from joined prompt text.
+/// Handles both a whole-wrapper text and a merged wrapper+text prefix.
+fn strip_leading_instructions_wrapper(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<system_instructions>") {
+        return text.to_string();
+    }
+    // Use the existing split function: it returns (wrapper, rest).
+    if let Some((_wrapper, rest)) = split_acp_instruction_prefix(trimmed) {
+        return rest;
+    }
+    // The whole text is a wrapper with no trailing content → empty prompt.
+    if regex_safe_match_whole(trimmed) {
+        return String::new();
+    }
+    text.to_string()
 }
 
 /// The `session/new` request params.
@@ -335,6 +535,69 @@ impl NewSessionParams {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+        }
+    }
+}
+
+/// The `session/load` request params.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadSessionParams {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub mcp_servers: Vec<Value>,
+}
+
+impl LoadSessionParams {
+    /// Parse `session/load` params. Unknown fields are ignored.
+    pub fn parse(params: &Value) -> LoadSessionParams {
+        LoadSessionParams {
+            session_id: params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
+            mcp_servers: params
+                .get("mcpServers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The `session/fork` request params.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForkSessionParams {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub mcp_servers: Vec<Value>,
+    /// Whether the request allows a foreign cwd (the `_meta` opt-in, PRIME-25).
+    pub allow_foreign_cwd: bool,
+}
+
+impl ForkSessionParams {
+    /// Parse `session/fork` params. Unknown fields are ignored.
+    pub fn parse(params: &Value) -> ForkSessionParams {
+        let allow_foreign_cwd = params
+            .get("_meta")
+            .and_then(|meta| meta.get(super::meta::PRIME_AGENT_META_NAMESPACE))
+            .and_then(|payload| payload.get("allowForeignCwd"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        ForkSessionParams {
+            session_id: params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
+            mcp_servers: params
+                .get("mcpServers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            allow_foreign_cwd,
         }
     }
 }
@@ -454,6 +717,7 @@ pub fn initialize_result(product_version: &str) -> InitializeResult {
             session_capabilities: SessionCapabilities {
                 close: CloseCapability::default(),
                 list: ListCapability::default(),
+                fork: ForkCapability::default(),
             },
         },
         agent_info: AgentInfo {
@@ -486,7 +750,7 @@ mod tests {
                     "loadSession": true,
                     "promptCapabilities": { "image": true, "embeddedContext": true },
                     "mcpCapabilities": { "http": true },
-                    "sessionCapabilities": { "close": {}, "list": {} },
+                    "sessionCapabilities": { "close": {}, "list": {}, "fork": {} },
                 },
                 "agentInfo": { "name": "prime-agent", "title": "Prime Agent", "version": "9.9.9" },
                 "_meta": {
@@ -589,11 +853,50 @@ mod tests {
             status: Some(AcpToolStatus::Completed),
             content: Some(vec![ToolCallContent::new("42")]),
             meta: None,
+            blocked: None,
         };
         let value = update.to_bare_value();
         assert_eq!(value["sessionUpdate"], "tool_call_update");
         assert_eq!(value["status"], "completed");
         assert_eq!(value["content"][0]["type"], "content");
         assert_eq!(value["content"][0]["content"]["text"], "42");
+    }
+
+    #[test]
+    fn split_acp_prompt_blocks_separates_wrapper_and_rest() {
+        let prompt = json!([
+            { "type": "text", "text": "<system_instructions>some instructions</system_instructions>" },
+            { "type": "text", "text": "[rlm-mirror:abcdef0123456789abcdef0123456789]
+[task from parent]
+
+Do work" },
+        ]);
+        let split = split_acp_prompt_blocks(prompt.as_array().unwrap());
+        assert!(split.instructions_text.contains("system_instructions"));
+        assert_eq!(split.rest_texts.len(), 1);
+        assert!(split.rest_texts[0].starts_with("[rlm-mirror:"));
+    }
+
+    #[test]
+    fn split_acp_prompt_blocks_handles_merged_wrapper_and_text() {
+        let prompt = json!([
+            { "type": "text", "text": "<system_instructions>instructions</system_instructions>[rlm-mirror:abcdef0123456789abcdef0123456789]
+        body" },
+        ]);
+        let split = split_acp_prompt_blocks(prompt.as_array().unwrap());
+        assert!(split.instructions_text.contains("system_instructions"));
+        assert_eq!(split.rest_texts.len(), 1);
+        assert!(split.rest_texts[0].starts_with("[rlm-mirror:"));
+    }
+
+    #[test]
+    fn split_acp_prompt_blocks_no_wrapper() {
+        let prompt = json!([
+            { "type": "text", "text": "plain text prompt" },
+        ]);
+        let split = split_acp_prompt_blocks(prompt.as_array().unwrap());
+        assert!(split.instructions_text.is_empty());
+        assert_eq!(split.rest_texts.len(), 1);
+        assert_eq!(split.rest_texts[0], "plain text prompt");
     }
 }

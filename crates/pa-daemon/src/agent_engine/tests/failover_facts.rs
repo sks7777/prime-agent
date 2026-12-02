@@ -101,6 +101,7 @@ fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -187,5 +188,150 @@ fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
         );
         primary_server.join().unwrap();
         backup_server.join().unwrap();
+    });
+}
+
+/// A mid-turn `set_model` (the daemon `set_model` command, dispatched
+/// concurrently while the retry/failover loop is active) must survive
+/// the failover restore: the restore callback checks the live
+/// `provider_target` against the backup model it installed and skips
+/// when they differ (the user's switch is the intended state).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mid_turn_set_model_survives_failover_restore() {
+    let _guard = FAUX_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backup = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secondary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut providers = Map::new();
+    for (name, listener) in [
+        ("facts-primary", &primary),
+        ("facts-backup", &backup),
+        ("facts-secondary", &secondary),
+    ] {
+        providers.insert(
+            name.to_string(),
+            json!({
+                "api": "openai-completions",
+                "baseUrl": format!("http://{}/v1", listener.local_addr().unwrap()),
+                "apiKey": "sk-facts-test",
+                "models": [{
+                    "id": "mock-1", "name": name, "api": "openai-completions",
+                    "input": ["text"], "contextWindow": 128_000, "maxTokens": 4096
+                }]
+            }),
+        );
+    }
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({"providers": providers}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "retry": {"enabled": true, "maxRetries": 1, "baseDelayMs": 1,
+                "failover": {"enabled": true, "maxRetries": 1, "baseDelayMs": 1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = Arc::new(
+        AgentSessionEngine::new(AgentEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir,
+            provider: Some("facts-primary".to_string()),
+            model: Some("mock-1".to_string()),
+            api_key: None,
+            thinking: None,
+            session_dir: None,
+            session_file: None,
+            faux_script: None,
+            supervisor_link: None,
+            telemetry_disabled: Some(true),
+            cron_store: None,
+            queued_steering_probe: None,
+            session_mode: None,
+        })
+        .unwrap(),
+    );
+    engine.register_arc();
+    let model = engine.resolve_model().unwrap();
+    engine.ensure_core_session(&model).unwrap();
+    let core = engine.session.blocking_lock().as_ref().unwrap().clone();
+    let primary_facts = core.turn_boundary.bound().unwrap();
+    assert_eq!(primary_facts.model_info.provider, "facts-primary");
+    std::thread::scope(|scope| {
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let primary_server = scope.spawn(move || {
+            for _ in 0..2 {
+                let mut stream = request(&primary);
+                let body = r#"{"error":{"message":"mock provider overloaded","type":"server_error","code":500}}"#;
+                write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let backup_server = scope.spawn(move || {
+            let mut stream = request(&backup);
+            arrived_tx.send(()).unwrap();
+            // Hold the response until the mid-turn switch_model has settled
+            // so the next retry reads the updated `provider_target`.
+            let _ = release_rx.recv_timeout(DEADLINE);
+            let body = r#"{"error":{"message":"mock provider overloaded","type":"server_error","code":500}}"#;
+            write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let secondary_server = scope.spawn(move || {
+            let mut stream = request(&secondary);
+            let body = r#"{"error":{"message":"mock provider overloaded","type":"server_error","code":500}}"#;
+            write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let running = Arc::clone(&engine);
+        let turn = scope.spawn(move || {
+            let mut events = Vec::new();
+            admit(
+                &running,
+                "exercise mid-turn model switch".to_string(),
+                &mut events,
+            );
+            events
+        });
+        arrived_rx
+            .recv_timeout(DEADLINE)
+            .expect("backup request must arrive after primary failures");
+        // Switch the model to the secondary provider while the failover
+        // loop is still active (the backup hasn't responded yet).
+        engine.switch_model(EngineModelSelection {
+            provider: Some("facts-secondary".to_string()),
+            model: Some("mock-1".to_string()),
+            api_key: None,
+            thinking: None,
+        });
+        // Release the backup so the failover can continue.
+        release_tx.send(()).unwrap();
+        let events = turn.join().unwrap();
+        // The turn must end with an error (all providers returned 500).
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Done(Err(_)))),
+            "the turn must end with an error after all providers failed"
+        );
+        // The model must be the secondary, not restored to the primary.
+        let target = engine
+            .provider_target
+            .read()
+            .expect("provider target lock")
+            .clone()
+            .expect("provider target set after the turn");
+        assert_eq!(
+            target.model.provider, "facts-secondary",
+            "the mid-turn set_model must survive the failover restore"
+        );
+        primary_server.join().unwrap();
+        backup_server.join().unwrap();
+        secondary_server.join().unwrap();
     });
 }

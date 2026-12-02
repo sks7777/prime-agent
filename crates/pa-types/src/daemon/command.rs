@@ -123,6 +123,10 @@ pub struct PromptInput {
     /// a caller-supplied value can never name a live mint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rlm_notice_nonce: Option<String>,
+    /// Resume the dangling same-text user turn instead of appending a
+    /// duplicate user message (PRIME-55). Set by prompt-recovery re-issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_pending_user_message: Option<bool>,
 }
 
 /// Client commands, tagged by `type`. Every variant carries `id` (bare
@@ -668,6 +672,14 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    ResolveRlmMirrorAdmission {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        child_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     WaitForIdle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -955,6 +967,15 @@ pub enum DaemonCommand {
         active_session_id: String,
         provider: String,
         model_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    SetMode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },
@@ -1360,6 +1381,30 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Triggers an immediate orphan sweep: passivates workers whose ACP
+    /// client disconnected but whose process stayed alive holding a session
+    /// file lease. Sent by the ACP session-load path to clear a foreign
+    /// holder before retrying the switch, instead of waiting for the 300s
+    /// periodic sweep. Control-plane (no `active_session_id`).
+    TriggerOrphanSweep {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Passivates the resident worker holding one session file when no
+    /// client still subscribes to it: the ACP session-load retry's last
+    /// resort for a wake-launched holder (no owner, no bridge id) the
+    /// orphan sweep cannot see. Control-plane (no `active_session_id`).
+    PassivateFileHolder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// The held session file (absolute path).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_path: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1400,5 +1445,10 @@ mod tests {
     #[test]
     fn mark_anthropic_warning_shown_roundtrip() {
         rt::<DaemonCommand>(r#"{"type":"mark_anthropic_warning_shown","activeSessionId":"s1"}"#);
+    }
+
+    #[test]
+    fn trigger_orphan_sweep_roundtrip() {
+        rt::<DaemonCommand>(r#"{"type":"trigger_orphan_sweep"}"#);
     }
 }

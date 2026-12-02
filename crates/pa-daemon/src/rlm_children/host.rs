@@ -16,6 +16,12 @@ use super::{
     SupervisorChildSessions, SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS,
     RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
+use crate::rlm_bb_mirror::{
+    bb_mirror_env_from_process, bb_reasoning_level_from_thinking, build_rlm_mirror_prompt,
+    mirror_thread_title, new_mirror_claim_nonce, should_auto_mirror_rlm_child,
+    spawn_bb_mirror_thread, BbMirrorSpawnOptions, BB_MIRROR_WAIT_TIMEOUT_MS,
+};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(super) enum PromptWait {
@@ -289,6 +295,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     session_id: created.session_id.clone(),
                     session_dir: created.session_dir.clone(),
                     model: model.clone(),
+                    thinking_level: thinking.unwrap_or("").to_string(),
                     label: rlm_child_label(&request.prompt),
                     started_at_ms: now_ms(),
                     run: RunState::held(),
@@ -309,6 +316,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     session_file: created.session_file.clone(),
                     last_emitted_status: None,
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                    waiting_mirror_admission: false,
+                    auto_mirror_thread: false,
+                    mirror_claim_nonce: None,
+                    mirror_admission_waker: None,
+                    mirror_wait_settled: false,
                 };
                 let record = Arc::new(Mutex::new(record));
                 this.children.lock().await.push(Arc::clone(&record));
@@ -318,8 +330,69 @@ impl RlmSubagentHost for SupervisorChildSessions {
             }
             .await;
             let (record, created, model) = admission?;
-            // The handle returns at registration. A positive collect can
-            // release this child before the parent turn boundary.
+            // Auto-mirror: a depth-0 bb session mirrors a plain rlm.spawn
+            // child into the bb thread list (PRIME-24). Explicit bb_mirror
+            // modes: Some(false) forces a plain invisible child; Some(true)
+            // defers admission to a caller-provided mirror thread.
+            let mirror_claim_nonce: Option<String> = if request.bb_mirror != Some(false) {
+                let env: HashMap<String, String> = std::env::vars().collect();
+                if should_auto_mirror_rlm_child(identity.rlm_depth, &env) {
+                    let nonce = new_mirror_claim_nonce();
+                    let mirror_prompt = build_rlm_mirror_prompt(&nonce, &request.prompt);
+                    let title = mirror_thread_title(&name, &request.prompt);
+                    if let Some(bb_env) = bb_mirror_env_from_process(&env) {
+                        // Pass the full model selector: bb's --model forwards it
+                        // to the ACP provider (prime-agent) which resolves it.
+                        let model_id = model.clone();
+                        let reasoning =
+                            bb_reasoning_level_from_thinking(request.thinking.as_deref());
+                        match spawn_bb_mirror_thread(BbMirrorSpawnOptions {
+                            project_id: bb_env.project_id,
+                            environment_id: bb_env.environment_id,
+                            title,
+                            prompt: mirror_prompt,
+                            bb_command: bb_env.bb_cli,
+                            timeout_ms: Some(BB_MIRROR_WAIT_TIMEOUT_MS),
+                            model: Some(model_id),
+                            reasoning_level: reasoning,
+                        })
+                        .await
+                        {
+                            Ok(_) => {
+                                let mut record_guard = record.lock().await;
+                                record_guard.auto_mirror_thread = true;
+                                record_guard.mirror_claim_nonce = Some(nonce.clone());
+                                Some(nonce)
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "pa-daemon: bb mirror thread spawn failed for {child_id}: {error:#}"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else if request.bb_mirror == Some(true) {
+                    let nonce = new_mirror_claim_nonce();
+                    let (waker, _waiter) = tokio::sync::oneshot::channel();
+                    {
+                        let mut record_guard = record.lock().await;
+                        record_guard.waiting_mirror_admission = true;
+                        record_guard.mirror_claim_nonce = Some(nonce.clone());
+                        record_guard.mirror_admission_waker = Some(waker);
+                    }
+                    Some(nonce)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // The task prompt runs detached from the spawn admission: the
+            // handle returns at registration and the child's first turn
+            // starts after the parent's continuation request is in flight.
             let watcher_this = Arc::clone(&this);
             let watcher_record = Arc::clone(&record);
             // TS `spawnMessage`: the kickoff rides prompt admission as
@@ -471,6 +544,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 name,
                 session_dir: created.session_dir,
                 model,
+                mirror_claim_nonce,
             })
         })
     }
@@ -642,6 +716,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                                     label: None,
                                     last_activity_at: Some(deleted.started_at_ms),
                                     activity_stale_ms: None,
+                                    waiting_mirror_admission: None,
+                                    auto_mirror_thread: None,
                                 },
                                 outcome: Some("deleted"),
                             });

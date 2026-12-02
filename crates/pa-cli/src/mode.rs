@@ -91,6 +91,8 @@ pub struct RuntimeConfig {
     pub telemetry_disabled: bool,
     pub serialized_refine: bool,
     pub initial_goal: Option<InitialGoal>,
+    /// `--session-mode <ask|plan|code|debug>`: start in a specific mode.
+    pub session_mode: Option<String>,
 }
 
 /// Session selection options that stay client-side.
@@ -120,6 +122,9 @@ pub struct RunOptions {
     pub daemon_socket: Option<String>,
     pub a2a: crate::args::A2aArgs,
     pub list_models: Option<Option<String>>,
+    /// `model list --acp`: emit the ACP bridge format (`provider/model - name (provider)`)
+    /// instead of the human-readable table, so the bb ACP provider bridge can parse models.
+    pub list_models_acp: bool,
     /// The combined first prompt (stdin + @file text + first message).
     pub initial_message: Option<String>,
     /// The `@file` image attachments for the initial prompt; only the
@@ -278,6 +283,7 @@ pub fn runtime_config_from_args(
             objective: objective.clone(),
             token_budget: parsed.goal_token_budget,
         }),
+        session_mode: parsed.session_mode.clone(),
     }
 }
 

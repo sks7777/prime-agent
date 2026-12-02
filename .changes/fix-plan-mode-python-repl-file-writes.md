@@ -1,0 +1,1 @@
+- Fixed: plan mode now allows writing plan files (PLAN*.md, plans/*.md) and tmp paths from python_repl, matching the edit and bash tool behavior.

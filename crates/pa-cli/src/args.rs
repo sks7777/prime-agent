@@ -184,10 +184,14 @@ pub struct Args {
     pub autonomous_timeout_ms: Option<u64>,
     pub goal: Option<String>,
     pub goal_token_budget: Option<u32>,
+    /// `--session-mode <ask|plan|code|debug>`: start in a specific mode.
+    pub session_mode: Option<String>,
     /// The `--list-models` flag's tri-state (None = absent,
     /// Some(None) = the bare flag, Some(Some(x)) = with a value).
     #[allow(clippy::option_option)] // the CLI flag's tri-state is genuinely a double Option
     pub list_models: Option<Option<String>>,
+    /// `model list --acp`: emit ACP bridge format.
+    pub list_models_acp: bool,
     pub offline: bool,
     pub verbose: bool,
     pub messages: Vec<String>,
@@ -441,6 +445,17 @@ pub fn parse_args(args: &[String]) -> Args {
                 let value = require_value!(arg);
                 result.goal_token_budget = parse_positive_u32(&value, arg, &mut result.diagnostics);
             }
+            "--session-mode" => {
+                let value = require_value!(arg);
+                match value.as_str() {
+                    "ask" | "plan" | "code" | "debug" => result.session_mode = Some(value),
+                    _ => {
+                        result.diagnostics.push(Diagnostic::error(format!(
+                            "Invalid --session-mode \"{value}\". Valid values: ask, plan, code, debug"
+                        )));
+                    }
+                }
+            }
             "--list-models" => {
                 let has_search = args
                     .get(i + 1)
@@ -461,6 +476,7 @@ pub fn parse_args(args: &[String]) -> Args {
             }
             "--verbose" => result.verbose = true,
             "--offline" => result.offline = true,
+            "--acp" => result.list_models_acp = true,
             _ if arg.starts_with("--resume=") => {
                 let value = &arg["--resume=".len()..];
                 if value.is_empty() {

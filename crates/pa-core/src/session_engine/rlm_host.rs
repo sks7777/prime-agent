@@ -40,6 +40,8 @@ pub struct RlmSpawnHandle {
     pub name: String,
     pub session_dir: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_claim_nonce: Option<String>,
 }
 
 /// `rlm.create_session` handle: one resident depth-0 daemon session.
@@ -81,6 +83,13 @@ pub struct RlmSubagentEntry {
     pub last_activity_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_stale_ms: Option<u64>,
+    /// True while a bb-mirror child is parked waiting for its mirror
+    /// thread's first prompt (PRIME-11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_mirror_admission: Option<bool>,
+    /// True when this child was auto-mirrored into a bb thread (PRIME-24).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_mirror_thread: Option<bool>,
 }
 
 /// Live child activity projected onto the roster row.
@@ -168,12 +177,18 @@ pub struct RlmSpawnRequest {
     pub kind: RlmSpawnKind,
     /// Working directory; the host resolves relative paths against the session cwd.
     pub cwd: Option<String>,
+    /// Sampling temperature for the child's LLM calls (None = provider default).
+    pub temperature: Option<f64>,
     /// The parent's in-flight turn request the spawn anchors to (TS
     /// `spawnedByRequestId`): `None` for a spawn outside an active run.
     pub spawned_by_request_id: Option<String>,
     /// The factory run that spawned the child; the daemon records it on
     /// the child's ledger spawn edge.
     pub factory: Option<RlmFactoryTag>,
+    /// bb mirror intent (PRIME-11/PRIME-24): `None` = auto-mirror (host
+    /// decides), `Some(true)` = explicit mirror (caller brings its own
+    /// thread), `Some(false)` = force plain headless child.
+    pub bb_mirror: Option<bool>,
 }
 
 /// The factory executor's run tag on a spawned child (`rlm.spawn`'s
@@ -698,10 +713,12 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "name",
             "model",
             "thinking",
+            "temperature",
             "cwd",
             "factory",
             "factoryContract",
             "kind",
+            "bb_mirror",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -736,11 +753,13 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
     let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
-        Some(tag) => Some(serde_json::from_value(tag.clone()).map_err(|_| {
-            anyhow::anyhow!(
-                "{OPERATION} factory must be an object with string runId, specId, and stateId"
-            )
-        })?),
+        Some(tag) => Some(
+            serde_json::from_value::<RlmFactoryTag>(tag.clone()).map_err(|_| {
+                anyhow::anyhow!(
+                    "{OPERATION} factory must be an object with string runId, specId, and stateId"
+                )
+            })?,
+        ),
     };
     match (kwargs.get("factoryContract"), factory.as_mut()) {
         (None | Some(Value::Null), _) => {}
@@ -750,6 +769,8 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         }
         (Some(_), _) => anyhow::bail!("{OPERATION} factoryContract must be an object"),
     }
+    let temperature = optional_f64_kwarg(&kwargs, "temperature", OPERATION)?;
+    let bb_mirror = optional_bool_kwarg(&kwargs, "bb_mirror", OPERATION)?;
     Ok(RlmSpawnRequest {
         prompt: prompt.to_string(),
         name,
@@ -757,8 +778,10 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         thinking,
         kind,
         cwd,
+        temperature,
         spawned_by_request_id: None,
         factory,
+        bb_mirror,
     })
 }
 
@@ -974,6 +997,40 @@ fn cwd_kwarg(kwargs: &Map<String, Value>, operation: &str) -> anyhow::Result<Opt
     }
 }
 
+/// Present-but-non-number kwargs fail; the value must be finite.
+fn optional_f64_kwarg(
+    kwargs: &Map<String, Value>,
+    key: &str,
+    operation: &str,
+) -> anyhow::Result<Option<f64>> {
+    match kwargs.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let value = n
+                .as_f64()
+                .ok_or_else(|| anyhow::anyhow!("{operation} {key} must be a finite number"))?;
+            if !value.is_finite() {
+                anyhow::bail!("{operation} {key} must be a finite number");
+            }
+            Ok(Some(value))
+        }
+        Some(_) => anyhow::bail!("{operation} {key} must be a number"),
+    }
+}
+
+/// Present-but-non-bool kwargs fail; `None`/`Null` → `None` (absent).
+fn optional_bool_kwarg(
+    kwargs: &Map<String, Value>,
+    key: &str,
+    operation: &str,
+) -> anyhow::Result<Option<bool>> {
+    match kwargs.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => anyhow::bail!("{operation} {key} must be a boolean"),
+    }
+}
+
 fn reject_unsupported_kwargs(
     kwargs: &Map<String, Value>,
     operation: &str,
@@ -1035,6 +1092,7 @@ mod tests {
                     name: "worker".into(),
                     session_dir: "/tmp/sub-1".into(),
                     model: "p/m".into(),
+                    mirror_claim_nonce: None,
                 })
             })
         }
@@ -1075,6 +1133,8 @@ mod tests {
                     label: Some("child agent".into()),
                     last_activity_at: Some(1_000),
                     activity_stale_ms: None,
+                    waiting_mirror_admission: None,
+                    auto_mirror_thread: None,
                 }])
             })
         }
@@ -1099,6 +1159,8 @@ mod tests {
                         label: None,
                         last_activity_at: None,
                         activity_stale_ms: None,
+                        waiting_mirror_admission: None,
+                        auto_mirror_thread: None,
                     },
                     outcome: Some("deleted"),
                 })
@@ -1559,6 +1621,92 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "rlm.spawn name must be a string");
+
+        // Temperature kwarg: valid, absent, invalid type, non-finite.
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "temperature": 0.7 } }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.last().unwrap().temperature, Some(0.7));
+        drop(requests);
+
+        let response = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w" } }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.last().unwrap().temperature, None);
+        drop(requests);
+
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "temperature": "hot" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "rlm.spawn temperature must be a number");
+
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "temperature": null } }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.last().unwrap().temperature, None);
+        drop(requests);
+
+        // bb_mirror kwarg: true, false, absent, invalid type.
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "bb_mirror": true } }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.last().unwrap().bb_mirror, Some(true));
+        drop(requests);
+
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "bb_mirror": false } }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.last().unwrap().bb_mirror, Some(false));
+        drop(requests);
+
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w" } }),
+        )
+        .await
+        .unwrap();
+        let requests = spawn_requests.lock().await;
+        assert_eq!(requests.last().unwrap().bb_mirror, None);
+        drop(requests);
+
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": "w", "bb_mirror": "yes" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "rlm.spawn bb_mirror must be a boolean");
     }
 
     #[tokio::test]

@@ -313,6 +313,7 @@ impl SupervisorChildSessionsInner {
             active_session_id: selector.to_string(),
             message: prompt.to_string(),
             input: PromptInput {
+                resume_pending_user_message: None,
                 content: None,
                 images: None,
                 streaming_behavior: None,
@@ -917,6 +918,7 @@ impl SupervisorChildSessionsInner {
             active_session_id: self.parent_active_session_id.clone(),
             message: content,
             input: PromptInput {
+                resume_pending_user_message: None,
                 content: None,
                 images: None,
                 streaming_behavior: None,

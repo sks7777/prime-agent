@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import sys
 import types
 from dataclasses import dataclass
@@ -34,6 +36,7 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    mirror_claim_nonce: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,7 @@ class RLMCreateSessionHandle:
     name: str
     session_file: Path
     model: str
+    mirror_claim_nonce: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,7 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
         name=name,
         session_dir=Path(session_dir),
         model=model,
+        mirror_claim_nonce=payload.get("mirror_claim_nonce"),
     )
 
 
@@ -194,6 +199,7 @@ def _create_session_handle_from_payload(payload: Any) -> RLMCreateSessionHandle:
         name=name,
         session_file=Path(session_file),
         model=model,
+        mirror_claim_nonce=payload.get("mirror_claim_nonce"),
     )
 
 

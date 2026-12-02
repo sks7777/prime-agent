@@ -15,7 +15,7 @@
 //! renders the copied transcript and takes new turns on the fork. The source
 //! stays hosted by a live worker for the whole run (TS parity: no
 //! daemon-active guard on the fork arm).
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
 mod daemon_socket;

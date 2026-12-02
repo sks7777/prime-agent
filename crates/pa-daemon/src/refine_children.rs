@@ -115,6 +115,8 @@ impl AgentSessionEngine {
         // release below.
         let handle = children
             .spawn(RlmSpawnRequest {
+                bb_mirror: None,
+                temperature: None,
                 prompt,
                 name: None,
                 model: None,
