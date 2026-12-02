@@ -22,7 +22,7 @@ class RlmEndTurnTest(unittest.TestCase):
             result = asyncio.run(rlm_module.rlm.end_turn())
 
         host_request.assert_awaited_once_with("rlm.end_turn", {})
-        assert result == {"endedTurn": True}
+        assert result is None  # namespace suppresses the dict to avoid stdout leak
 
 
 if __name__ == "__main__":

@@ -222,6 +222,7 @@ async def spawn(
     temperature: float | None = None,
     bb_mirror: bool | None = None,
     cwd: str | None = None,
+    factory: dict[str, str] | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -238,8 +239,11 @@ async def spawn(
     child. ``True`` defers the admission prompt: the child waits for its task
     from a bb mirror thread the caller brings itself (the thread's prompt is the
     task with a leading ``[rlm-mirror:<claim-nonce>]`` marker line).
+    ``cwd`` starts the child in that directory (relative paths resolve against
+    the session cwd; it must exist).
+    ``factory`` passes a factory state-machine spec for the child to run.
     """
-    return await _spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, bb_mirror=bb_mirror, cwd=cwd)
+    return await _spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, bb_mirror=bb_mirror, cwd=cwd, factory=factory)
 
 
 async def _spawn(
@@ -270,6 +274,10 @@ async def _spawn(
         kwargs["temperature"] = float(temperature)
     if bb_mirror is not None:
         kwargs["bb_mirror"] = bool(bb_mirror)
+    if cwd is not None:
+        kwargs["cwd"] = cwd
+    if factory is not None:
+        kwargs["factory"] = factory
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
@@ -808,10 +816,12 @@ class _RLMNamespace:
         name: str,
         model: str | None = None,
         thinking: str | None = None,
+        cwd: str | None = None,
         temperature: float | None = None,
         bb_mirror: bool | None = None,
+        factory: dict[str, str] | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, bb_mirror=bb_mirror)
+        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, temperature=temperature, bb_mirror=bb_mirror, factory=factory)
 
     async def create_session(
         self,
@@ -846,8 +856,8 @@ class _RLMNamespace:
     async def collect(self, targets: Any = None, *, timeout_ms: int = 0) -> list[RLMChildResult]:
         return await collect(targets, timeout_ms=timeout_ms)
 
-    async def end_turn(self) -> dict[str, Any]:
-        return await end_turn()
+    async def end_turn(self) -> None:
+        await end_turn()
 
     factory = _RLMFactoryNamespace()
 

@@ -287,7 +287,9 @@ async fn host_requests_round_trip_to_registered_handlers() {
     // marks the executing cell, and the flag rides the settled result.
     let ended = execute(&manager, "result = await rlm.end_turn()\nresult").await;
     assert_eq!(ended.status, ExecuteStatus::Ok, "cell: {:?}", ended.error);
-    assert_eq!(ended.result.as_deref(), Some("{'endedTurn': True}"));
+    // The namespace end_turn() returns None (suppresses the host reply to
+    // avoid a stdout leak); the host-side ended_turn flag is the confirmation.
+    assert_eq!(ended.result.as_deref(), None);
     assert!(
         ended.ended_turn,
         "the end-turn flag must ride the settled result"
