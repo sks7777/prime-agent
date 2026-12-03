@@ -65,6 +65,14 @@ but it **does not compile** (`decision_engine.rs:1065`: misplaced
    — этого метода **не существует** в `std::time::Duration`. Три файла были сломаны
    этой "правкой". Upstream-ошибки clippy/fmt не входят в задачу миграции.
 
+10. **`import math` перед `from __future__ import annotations` сломал ядро.** При
+    ручном добавлении fork-поля `import math` в `rlm/__init__.py`, import был
+    вставлен после docstring, **перед** `from __future__ import annotations`. Python
+    требует `__future__`-импорты первыми после docstring. `ast.parse` пропустил эту
+    ошибку (проверяет грамматику, не семантику); ошибка всплыла только при `import rlm`
+    в рантайме. Плюс исходник был исправлен, но **установленный пакет в kernel-venv
+    не обновлён** — ядро импортирует из kernel-venv, не из исходника.
+
 ## Strategy: merge-based with manual conflict resolution
 
 Instead of cherry-picking 57 commits individually, use a single `git merge`
@@ -130,8 +138,24 @@ which is a method call, not a struct literal.
 - Re-apply fork additions: `mirror_claim_nonce`, `auto_mirror_thread`,
   `waiting_mirror_admission` fields on `RLMSpawnHandle` / `RlmSubagentEntry`
   classes, `bb_mirror` kwarg on `spawn()`
-- **Verify syntax** after editing: `python3 -c 'import ast; ast.parse(open("path").read())'`
-- **Reinstall** the runtime package after fixing so the kernel can load it
+- **`from __future__` imports должны быть первыми** после docstring.
+  Если добавляется `import math` или другой import, он идёт **после**
+  `from __future__ import annotations`, не перед ним. Иначе `import rlm`
+  падает с `SyntaxError: from __future__ imports must occur at the beginning
+  of the file`.
+- **Verify after editing** — используйте `import`, не `ast.parse`:
+  ```bash
+  python3 -c 'import rlm'  # проверяет семантику, не только грамматику
+  ```
+  `ast.parse` пропускает ошибки порядка `__future__`-импортов — он
+  проверяет грамматику, а не семантику. Только `import rlm` ловит эту
+  ошибку.
+- **Reinstall** the runtime package after fixing so the kernel can load it:
+  ```bash
+  pip install -e prime-agent-runtime/ --no-deps --force-reinstall
+  # Или копированием:
+  cp prime-agent-runtime/src/rlm/__init__.py ~/.prime/agent/kernel-venv/lib/python3.11/site-packages/rlm/__init__.py
+  ```
 
 `prime-agent-runtime/src/rlm/bash.py`:
 - Take **upstream entirely**. Fork's `_note_degrade` changes are superseded
@@ -297,8 +321,8 @@ cargo check --workspace
 # 4. FULL BINARY BUILD (this is what the daemon actually runs)
 cargo build --profile fast-release -p pa-cli --bin prime-agent
 
-# 5. Python runtime syntax check
-python3 -c 'import ast; ast.parse(open("prime-agent-runtime/src/rlm/__init__.py").read())'
+# 5. Python runtime check (import, не ast.parse — ast.parse пропускает __future__ ordering)
+python3 -c 'import rlm'
 
 # 6. Tests (focused, then full)
 cargo test -p pa-core -- --test-threads=4
@@ -452,8 +476,10 @@ pip install -e prime-agent-runtime/ --no-deps --force-reinstall
 # Or copy directly:
 cp prime-agent-runtime/src/rlm/__init__.py ~/.prime/agent/kernel-venv/lib/python3.11/site-packages/rlm/__init__.py
 
-# Verify syntax
-python3 -c 'import ast; ast.parse(open("prime-agent-runtime/src/rlm/__init__.py").read())'
+# Verify — используйте import, не ast.parse (ast.parse пропускает __future__ ordering)
+python3 -c 'import rlm'
+# Проверьте установленную копию тоже:
+python3 -c 'import sys; sys.path.insert(0, "~/.prime/agent/kernel-venv/lib/python3.11/site-packages"); import rlm'
 ```
 
 ### Stage 6: Full build verification
@@ -498,7 +524,8 @@ git branch -m local/v0.10.7-merge local/v0.10.7
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes (только fork-изменения; upstream warnings игнорируются — Rule 6)
 - [ ] `cargo build --profile fast-release -p pa-cli --bin prime-agent` passes
 - [ ] `cargo test --workspace` passes
-- [ ] `python3 -c 'import ast; ast.parse(open("prime-agent-runtime/src/rlm/__init__.py").read())'` passes
+- [ ] `python3 -c 'import rlm'` passes (не `ast.parse` — ast.parse пропускает __future__ ordering)
+- [ ] Установленный пакет в kernel-venv обновлён (`import rlm` работает из kernel-venv)
 - [ ] `./scripts/run-rust-daemon.sh` starts without errors
 - [ ] `session/fork` arm present in `handle_incoming`
 - [ ] `session_mode()` method present on `SessionEngine` trait
@@ -523,3 +550,5 @@ git branch -m local/v0.10.7-merge local/v0.10.7
 8. **Single commit** - not 60 commits with fix-up commits mixed in
 9. **НЕ править upstream clippy/fmt** - upstream warnings игнорируются (Rule 6)
 10. **НЕ использовать `Duration::from_mins()`** - метод не существует (Rule 7)
+11. **`import rlm` вместо `ast.parse`** — проверка семантики, не только грамматики
+12. **Переустановка Python пакета в kernel-venv** — исходник и установленный пакет разные файлы

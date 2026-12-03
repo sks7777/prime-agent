@@ -3,12 +3,11 @@
 //! turn state machine, and the export/telemetry reads.
 
 use super::{
-    artifact_reference, json, map_thinking_level, AgentSessionEngine, Arc,
-    BranchSummaryOutcome, BranchSummaryRequest, BranchSummaryRun, CompactionOutcome,
-    CompactionRequest, CompactionRun, EngineEvent, EngineModelSelection, GoalWakeKind,
-    ParentIdentity, PromptContextBoundary, PromptRequest, ProviderTarget, SessionEngine,
-    SideQuestionOutcome, SideQuestionRequest, TurnAdmission, TurnPrompt, Value,
-    DEFAULT_RLM_MAX_DEPTH,
+    artifact_reference, json, map_thinking_level, AgentSessionEngine, Arc, BranchSummaryOutcome,
+    BranchSummaryRequest, BranchSummaryRun, CompactionOutcome, CompactionRequest, CompactionRun,
+    EngineEvent, EngineModelSelection, GoalWakeKind, ParentIdentity, PromptContextBoundary,
+    PromptRequest, ProviderTarget, SessionEngine, SideQuestionOutcome, SideQuestionRequest,
+    TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
 };
 
 fn now_millis() -> u64 {
@@ -1471,11 +1470,7 @@ impl SessionEngine for AgentSessionEngine {
                 )) {
                     return;
                 }
-                self.run_turns(
-                    TurnPrompt::Injected(message),
-                    aborted,
-                    &mut emit,
-                );
+                self.run_turns(TurnPrompt::Injected(message), aborted, &mut emit);
             } else {
                 emit(EngineEvent::Done(Ok(())));
             }
@@ -1614,11 +1609,6 @@ impl SessionEngine for AgentSessionEngine {
             emit(EngineEvent::Done(Err(refusal)));
             return;
         }
-        let initial_admission = if resume_tail {
-            TurnAdmission::ResumePending
-        } else {
-            TurnAdmission::FreshPrompt
-        };
         self.run_turns(turn_prompt, aborted, &mut emit);
         self.clear_image_route();
     }

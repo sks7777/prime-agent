@@ -25,7 +25,7 @@ const STOP_SETTLE_WAIT: Duration = Duration::from_secs(10);
 const STOP_SETTLE_POLL: Duration = Duration::from_millis(50);
 /// How long a concurrent open waits for the per-file single-flight before it answers the
 /// `worker is starting` shape (a sibling's whole launch holds the lock).
-const OPENING_LOCK_WAIT: Duration = Duration::from_mins(2);
+const OPENING_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// What reusing one resident answered: the live binding's summary, or a
 /// holder whose teardown frees the file.

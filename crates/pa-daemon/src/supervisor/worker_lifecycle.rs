@@ -22,6 +22,8 @@ use pa_types::platform::process::RecordedProcess;
 /// Which admission path publishes a fresh worker's passive family.
 pub(crate) enum RosterFamilySeedOwner {
     Create,
+    /// Reserved for the registration admission path (not yet wired in v0.10.7).
+    #[allow(dead_code)]
     Registration,
 }
 
@@ -928,7 +930,7 @@ impl Supervisor {
         })
         .await;
     }
-pub(crate) async fn passivate_orphaned_workers(self: &Arc<Self>) {
+    pub(crate) async fn passivate_orphaned_workers(self: &Arc<Self>) {
         for resident in self.registry.list().await {
             let (owner, acp_client) = {
                 let descriptor = resident.descriptor.lock().await;
@@ -989,8 +991,7 @@ pub(crate) async fn passivate_orphaned_workers(self: &Arc<Self>) {
         }
     }
 
-
-pub(crate) async fn handle_passivate_file_holder(
+    pub(crate) async fn handle_passivate_file_holder(
         self: &Arc<Self>,
         command_id: &str,
         type_name: &str,
@@ -1061,8 +1062,7 @@ pub(crate) async fn handle_passivate_file_holder(
         response_success(Some(command_id), type_name, None)
     }
 
-
-pub(crate) async fn handle_orphan_sweep(
+    pub(crate) async fn handle_orphan_sweep(
         self: &Arc<Self>,
         command_id: &str,
         type_name: &str,
@@ -1070,7 +1070,6 @@ pub(crate) async fn handle_orphan_sweep(
         self.passivate_orphaned_workers().await;
         response_success(Some(command_id), type_name, None)
     }
-
 }
 
 /// Whether a worker process is provably gone (the journal-owner rule: dead, or its pid now

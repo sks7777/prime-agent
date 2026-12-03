@@ -55,7 +55,7 @@ async fn faux_engine_with_mock_telemetry(
     let mock = std::sync::Arc::new(pa_telemetry::MockSink::new());
     let mut config = pa_telemetry::TelemetryClientConfig::new("install-1");
     config.batch_size = 1;
-    config.flush_interval = std::time::Duration::from_mins(10);
+    config.flush_interval = std::time::Duration::from_secs(600);
     config.sinks = vec![mock.clone() as std::sync::Arc<dyn pa_telemetry::TelemetrySink>];
     let client = pa_telemetry::TelemetryClient::spawn(config).expect("spawn client");
     let telemetry = pa_core::session_engine::telemetry::TelemetryWiring {

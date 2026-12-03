@@ -2,11 +2,10 @@
 //! handlers, the stale-id binding and rebind seam, and the saved-row
 //! builders.
 use super::{
-    anyhow, bail, join_all, json, mpsc, name_unavailable_error, paths,
-    reservation_key, response_failure, response_line, response_success, subscribers, Arc,
-    DaemonCommand, DaemonResponse, DaemonSessionLifecycle, NameScope, Outbound, Path, PathBuf,
-    ResidentWorker, Result, RosterFamilySeedOwner, RouteAdmission, Supervisor, Value,
-    ROUTE_TIMEOUT_MS,
+    anyhow, bail, join_all, json, mpsc, name_unavailable_error, paths, reservation_key,
+    response_failure, response_line, response_success, subscribers, Arc, DaemonCommand,
+    DaemonResponse, DaemonSessionLifecycle, NameScope, Outbound, Path, PathBuf, ResidentWorker,
+    Result, RosterFamilySeedOwner, RouteAdmission, Supervisor, Value, ROUTE_TIMEOUT_MS,
     SUMMARY_TIMEOUT_MS,
 };
 use crate::session_scan::list_sessions_with;
@@ -703,7 +702,7 @@ impl Supervisor {
         // into the command's top-level rest. Both shapes must classify an
         // ACP bridge session, or a restored ACP worker relaunches
         // unowned and re-holds its session lease past a dead bridge.
-        let execution_mode = create_config
+        let _execution_mode = create_config
             .and_then(|config| config.get("executionMode"))
             .or_else(|| create_rest.and_then(|rest| rest.get("executionMode")))
             .and_then(serde_json::Value::as_str);

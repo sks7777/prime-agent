@@ -109,7 +109,7 @@ fn continue_recent_targets_the_newest_saved_session_for_the_cwd() {
         other_cwd.path(),
     );
 
-    let future = std::time::SystemTime::now() + std::time::Duration::from_mins(1);
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     let handle = std::fs::File::options()
         .append(true)
         .open(&candidate)
@@ -958,7 +958,7 @@ async fn startup_flush_never_blocks_the_first_frame() {
     let sink = std::sync::Arc::new(GatedSink::default());
     let mut config = pa_telemetry::TelemetryClientConfig::new("install-1");
     config.batch_size = 20;
-    config.flush_interval = std::time::Duration::from_mins(10);
+    config.flush_interval = std::time::Duration::from_secs(600);
     config.sinks = vec![sink.clone() as std::sync::Arc<dyn pa_telemetry::TelemetrySink>];
     let client = pa_telemetry::TelemetryClient::spawn(config).expect("startup client");
 

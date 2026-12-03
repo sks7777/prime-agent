@@ -28,7 +28,9 @@ pub(crate) enum TurnAdmission {
     Continue,
     /// Resume the dangling same-text user turn: the transcript tail is
     /// already the user message, so the loop continues without appending
-    /// a duplicate (PRIME-55).
+    /// a duplicate (PRIME-55). Not yet wired: run_turns no longer takes
+    /// an initial admission (upstream v0.10.7 refactor).
+    #[allow(dead_code)]
     ResumePending,
 }
 

@@ -298,7 +298,6 @@ pub(crate) fn wait_for_compaction_start(started: &std::sync::atomic::AtomicBool)
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
-}
 
 /// The aborted `compaction_end` event: `aborted` with no
 /// `errorMessage`, `errorSeverity`, or `result`.
