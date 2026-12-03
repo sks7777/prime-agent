@@ -86,7 +86,9 @@ def _set_completion_notices_wired(wired: bool) -> None:
 # and the snapshot repr so both tell the same story.
 _DEGRADE_DIRECTIVE = (
     "The command runs in the background: do not await it again this turn; "
-    "end the turn and collect the final result on the completion notice."
+    "end the turn and collect the final result on the completion notice. "
+    "The snapshot is frozen; waiting never updates it. "
+    "The completion notice carries the full result."
 )
 
 

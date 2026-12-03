@@ -1,0 +1,1 @@
+- Taught the bash snapshot contract not to be worked around with `asyncio.sleep` waits: the agent-facing prompt and snapshot notice now say a completed `await bash()` already carries the full result and a frozen snapshot never updates, so agents stop adding 3-second sleeps to every cell.

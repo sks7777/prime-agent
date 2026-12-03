@@ -355,6 +355,10 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             }
         ));
         lines.push(
+            "Read a bash result the moment its await returns: a completed `await h` already carries the full output, and a still-running one stays a frozen snapshot that waiting never updates — no `asyncio.sleep`, no re-await."
+                .to_string(),
+        );
+        lines.push(
             if options.daemonless {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
             } else if agent_inbox {
