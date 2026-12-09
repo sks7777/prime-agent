@@ -588,7 +588,7 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
         })
     };
     // The cell started (bounded by the kernel boot).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_mins(3);
     while !marker.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

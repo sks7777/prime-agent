@@ -357,7 +357,7 @@ async fn assert_roster_answers_fast(socket: &Path, dir: &Path) {
         .expect("connect supervisor");
     // A fresh supervisor can still be settling: retry within the
     // deadline, and every request must answer fast.
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_mins(2);
     let mut last_error = String::new();
     let data = loop {
         assert!(

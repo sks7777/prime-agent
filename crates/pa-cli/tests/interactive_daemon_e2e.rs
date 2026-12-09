@@ -437,7 +437,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         });
     }
     let child = command.spawn().expect("spawn prime-agent --mode daemon");
-    daemon_socket::wait_until_listening(&socket, Duration::from_secs(60));
+    daemon_socket::wait_until_listening(&socket, Duration::from_mins(1));
     Supervisor { child, socket }
 }
 

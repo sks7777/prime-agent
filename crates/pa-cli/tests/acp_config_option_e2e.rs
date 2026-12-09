@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_mins(1);
 
 struct AcpChild {
     child: Child,
@@ -380,7 +380,7 @@ fn acp_daemon_attached_config_option_pickers() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "hello" }] }),
     );
-    let (prompt_response, _) = client.wait_response(prompt, Duration::from_secs(120));
+    let (prompt_response, _) = client.wait_response(prompt, Duration::from_mins(2));
     assert_eq!(prompt_response["result"]["stopReason"], "end_turn");
 
     // Switching back restores the effort picker at the persisted default.
@@ -449,7 +449,7 @@ fn acp_daemon_attached_config_option_pickers() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Name a river." }] }),
     );
-    let (prompt_response, _) = client.wait_response(prompt, Duration::from_secs(120));
+    let (prompt_response, _) = client.wait_response(prompt, Duration::from_mins(2));
     assert_eq!(prompt_response["result"]["stopReason"], "end_turn");
 
     let close = client.request("session/close", &json!({ "sessionId": session_id }));

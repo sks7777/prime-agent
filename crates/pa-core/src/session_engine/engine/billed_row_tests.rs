@@ -143,7 +143,7 @@ async fn a_billed_row_counts_into_the_run_cost() {
     let mock = Arc::new(pa_telemetry::MockSink::new());
     let mut config = pa_telemetry::TelemetryClientConfig::new("install-1");
     config.batch_size = 1;
-    config.flush_interval = std::time::Duration::from_secs(600);
+    config.flush_interval = std::time::Duration::from_mins(10);
     config.sinks = vec![mock.clone() as Arc<dyn pa_telemetry::TelemetrySink>];
     let telemetry = super::super::telemetry::TelemetryWiring {
         client: pa_telemetry::TelemetryClient::spawn(config).unwrap(),

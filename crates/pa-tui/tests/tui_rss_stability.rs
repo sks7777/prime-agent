@@ -224,7 +224,7 @@ fn interactive_session_rss_plateaus_over_long_stream() {
     });
 
     let outcome = outcome_rx
-        .recv_timeout(Duration::from_secs(300))
+        .recv_timeout(Duration::from_mins(5))
         .expect("interactive run finished");
     let _ = stop_tx.send(());
     let _ = rss_thread.join();
