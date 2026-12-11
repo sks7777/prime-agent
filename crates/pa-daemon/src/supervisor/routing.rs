@@ -1147,7 +1147,7 @@ impl Supervisor {
             let create = create;
             async move {
                 supervisor
-                    .launch_worker(&create, None, RosterFamilySeedOwner::Registration)
+                    .launch_worker(&create, None, RosterFamilySeedOwner::Create)
                     .await
             }
         });

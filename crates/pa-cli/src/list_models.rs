@@ -42,7 +42,11 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
         None => models,
     };
     filtered.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
-    print_table(&filtered);
+    if options.list_models_acp {
+        print_acp_bridge_format(&filtered);
+    } else {
+        print_table(&filtered);
+    }
     Ok(0)
 }
 
@@ -115,6 +119,26 @@ fn format_token_count(count: u64) -> String {
         }
     } else {
         format!("{}", count as u64)
+    }
+}
+
+/// One line per model in the ACP bridge format:
+/// `provider/model_id - model_id (provider)`, matching the patterns the
+/// vendored `provider-bridge-acp` parser expects (`MODEL_LINE_PATTERN`).
+/// Without this, the bb ACP provider shows only "Agent default".
+fn acp_bridge_lines(models: &[pa_types::ai::Model]) -> Vec<String> {
+    models
+        .iter()
+        .map(|model| {
+            let id = format!("{}/{}", model.provider, model.id);
+            format!("{id} - {} ({})", model.id, model.provider)
+        })
+        .collect()
+}
+
+fn print_acp_bridge_format(models: &[pa_types::ai::Model]) {
+    for line in acp_bridge_lines(models) {
+        println!("{line}");
     }
 }
 
@@ -212,5 +236,51 @@ mod tests {
             "pointed documentation file must exist on disk: {}",
             readme.display()
         );
+    }
+
+    #[test]
+    fn acp_bridge_lines_match_the_bridge_parser_pattern() {
+        let models = vec![
+            test_model("huggingface", "Qwen/Qwen3-235B-A22B"),
+            test_model("ollama-cloud", "deepseek-v4.1-flash"),
+        ];
+        let lines = acp_bridge_lines(&models);
+        assert_eq!(lines.len(), 2);
+        // Each line is `provider/model_id - model_id (provider)`, matching
+        // the bridge's MODEL_LINE_PATTERN = /^(\S+) - (.+)$/ .
+        assert_eq!(
+            lines[0],
+            "huggingface/Qwen/Qwen3-235B-A22B - Qwen/Qwen3-235B-A22B (huggingface)"
+        );
+        assert_eq!(
+            lines[1],
+            "ollama-cloud/deepseek-v4.1-flash - deepseek-v4.1-flash (ollama-cloud)"
+        );
+    }
+
+    fn test_model(provider: &str, id: &str) -> pa_types::ai::Model {
+        pa_types::ai::Model {
+            id: id.to_string(),
+            name: id.to_string(),
+            api: "faux".to_string(),
+            provider: provider.to_string(),
+            base_url: "http://localhost:0".to_string(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![pa_types::ai::ModelInput::Text],
+            cost: pa_types::ai::ModelCost {
+                input: pa_types::JsNumber::from(0.0),
+                output: pa_types::JsNumber::from(0.0),
+                cache_read: pa_types::JsNumber::from(0.0),
+                cache_write: pa_types::JsNumber::from(0.0),
+            },
+            context_window: 128_000,
+            max_tokens: 4_096,
+            max_tokens_explicit: false,
+            featured: None,
+            serving: None,
+            headers: None,
+            compat: None,
+        }
     }
 }

@@ -117,6 +117,12 @@ pub struct BuildSystemPromptOptions<'a> {
     /// daemonless print host or a daemon worker); a daemonless session
     /// without one cannot spawn at all.
     pub can_spawn: bool,
+    /// True inside a bb thread: delegation doctrine mentions auto-mirrored
+    /// children (PRIME-24).
+    pub inside_bb: Option<bool>,
+    /// Active plan-code mode (`None` = no mode). Injects the mode-specific
+    /// behavioral prompt layer into the system prompt.
+    pub session_mode: Option<crate::session_mode::SessionMode>,
 }
 
 /// Build the system prompt (assembled text only).
@@ -162,6 +168,24 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
                     extras.to_string(),
                 ));
             }
+        }
+    }
+
+    // Plan-code mode behavioral layer: injected after the static prefix so
+    // it rides the tail (mode is session-specific state, not cacheable).
+    if let Some(mode) = options.session_mode {
+        let (layer_name, layer_text) = match mode {
+            crate::session_mode::SessionMode::Plan => ("plan-mode", layers::PLAN_MODE_LAYER),
+            crate::session_mode::SessionMode::Code => ("code-mode", layers::CODE_MODE_LAYER),
+            crate::session_mode::SessionMode::Debug => ("debug-mode", layers::DEBUG_MODE_LAYER),
+            crate::session_mode::SessionMode::Ask => ("ask-mode", layers::ASK_MODE_LAYER),
+        };
+        if !layer_text.is_empty() {
+            segments.push(PromptSegment::dynamic_segment(
+                layer_name,
+                layers::layer_source(layer_name).unwrap_or_default(),
+                layer_text.trim().to_string(),
+            ));
         }
     }
     let cached_prefix_len = segments
@@ -399,6 +423,12 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             );
         }
     }
+    // PRIME-24: delegation doctrine for bb depth-0 sessions.
+    if depth == 0 && options.inside_bb == Some(true) {
+        lines.push(
+            "Inside bb, spawned children appear automatically as mirror child threads in the bb thread list; pass `bb_mirror=False` to `rlm.spawn` to keep a child invisible.".to_string(),
+        );
+    }
     lines.join("\n")
 }
 
@@ -518,6 +548,8 @@ mod tests {
                 daemonless: false,
                 cell_wait_budget: false,
                 can_spawn: false,
+                inside_bb: None,
+                session_mode: None,
             }
         }
     }

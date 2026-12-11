@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 // large_futures: stack-resident futures on hot paths by design.
 // too_many_lines: style gate. Casts: 64-bit targets; narrowing sits at
 // bounded OS/protocol boundaries.
@@ -346,6 +347,16 @@ impl Termios {
             && self.cflag == other.cflag
             && self.lflag == other.lflag
             && self.cc == other.cc
+            && {
+                #[cfg(target_os = "linux")]
+                {
+                    self.line == other.line
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    true
+                }
+            }
     }
 
     pub(crate) fn describe(&self) -> String {
@@ -1055,6 +1066,7 @@ pub(crate) fn quiet_child_epilogue() {
 
 pub(crate) fn child_options(socket: PathBuf) -> InteractiveOptions {
     InteractiveOptions {
+        session_mode: None,
         socket_path: socket,
         cwd: PathBuf::from("/tmp"),
         session_dir: None,

@@ -549,6 +549,8 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
+            temperature: None,
+            bb_mirror: None,
             factory: None,
         })
         .await

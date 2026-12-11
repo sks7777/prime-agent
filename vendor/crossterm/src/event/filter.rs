@@ -64,6 +64,7 @@ impl Filter for EventFilter {
 
 #[cfg(test)]
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // vendored: upstream crossterm code, not all types used by prime-agent
 pub(crate) struct InternalEventFilter;
 
 #[cfg(test)]

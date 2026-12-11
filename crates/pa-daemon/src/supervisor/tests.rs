@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(crate) enum RosterFamilySeedOwner {
+    Create,
+    Adopt,
+    Registration,
+}
+
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
@@ -1303,6 +1310,7 @@ async fn adoption_settles_then_seeds_the_roster_once() {
         last_failure_at: None,
         last_error: None,
         rest: Map::default(),
+        acp_client_id: None,
     };
     supervisor
         .registry
@@ -1360,7 +1368,7 @@ async fn a_create_while_shutting_down_is_refused() {
         rest: Map::default(),
     };
     let refused = supervisor
-        .launch_worker(&create, None, RosterFamilySeedOwner::Registration)
+        .launch_worker(&create, None, Default::default())
         .await
         .err()
         .expect("the shutting-down supervisor accepted a create");
@@ -1448,6 +1456,7 @@ async fn a_failed_stop_persist_gates_the_kill_stop_belt() {
         last_failure_at: None,
         last_error: None,
         rest: Map::default(),
+        acp_client_id: None,
     };
     // The persist target is a directory: the atomic write's rename cannot land there,
     // so the stop never durably starts.
@@ -1526,6 +1535,7 @@ async fn an_existing_tombstone_carries_the_stop_past_its_failed_re_write() {
         last_failure_at: None,
         last_error: None,
         rest: Map::default(),
+        acp_client_id: None,
     };
     // The persist target is a directory: the tombstone's redundant
     // re-write fails (the rename onto a directory cannot land).
@@ -1631,7 +1641,7 @@ async fn first_signal_drains_a_settling_turn_and_rejects_new_work() {
         "the first signal must start the drain"
     );
     let refused = supervisor
-        .launch_worker(&create, None, RosterFamilySeedOwner::Registration)
+        .launch_worker(&create, None, Default::default())
         .await
         .err()
         .expect("a create during the drain must be rejected");
@@ -1948,6 +1958,7 @@ async fn idle_passivation_refuses_a_client_owned_worker() {
         last_failure_at: None,
         last_error: None,
         rest: Map::default(),
+        acp_client_id: None,
     };
     let idle = pa_types::daemon::DaemonWorkerDescriptor {
         worker_id: "w-idle".to_string(),
@@ -2064,6 +2075,7 @@ async fn a_passivated_row_prompt_joins_an_already_hosting_resident() {
         last_failure_at: None,
         last_error: None,
         rest: Map::default(),
+        acp_client_id: None,
     };
     let resident = ResidentWorker::new("w-revived".to_string(), descriptor, artifacts.join("w.d"));
     supervisor
@@ -2553,6 +2565,7 @@ async fn a_ledger_child_wake_joins_an_already_hosting_resident() {
         last_failure_at: None,
         last_error: None,
         rest: Map::default(),
+        acp_client_id: None,
     };
     let resident = ResidentWorker::new("w-kid".to_string(), descriptor, artifacts.join("w.d"));
     supervisor

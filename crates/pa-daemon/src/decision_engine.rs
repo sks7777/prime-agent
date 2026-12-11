@@ -531,6 +531,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: Some(row),
+            resume_pending_user_message: None,
             batch: Vec::new(),
         }
     }
@@ -568,6 +569,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
             batch: Vec::new(),
         };
         // Cancellation arrives while the decision call runs: the check
@@ -659,6 +661,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
             batch: Vec::new(),
         };
         let mut events: Vec<EngineEvent> = Vec::new();
@@ -784,6 +787,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
             batch: Vec::new(),
         };
         let started = std::time::Instant::now();
@@ -1065,6 +1069,7 @@ mod tests {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
                 batch: Vec::new(),
             };
             let mut events: Vec<EngineEvent> = Vec::new();
@@ -1299,6 +1304,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
             batch: Vec::new(),
         };
         let mut events: Vec<EngineEvent> = Vec::new();
@@ -1432,6 +1438,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
             batch: Vec::new(),
         };
         let mut events: Vec<EngineEvent> = Vec::new();
@@ -1519,6 +1526,7 @@ mod tests {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
             batch: Vec::new(),
         };
         let mut events: Vec<EngineEvent> = Vec::new();

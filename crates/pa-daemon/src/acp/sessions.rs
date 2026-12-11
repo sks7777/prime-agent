@@ -112,6 +112,7 @@ async fn saved_sessions(
 /// `session/load`: open the saved session the id names, bind the
 /// connection to it, and host it like `session/new`, replaying its
 /// conversation before the response.
+#[allow(dead_code)] // superseded by daemon.rs handle_session_load (PRIME-53)
 pub(super) async fn handle_session_load(
     id: Value,
     params: Value,
@@ -280,6 +281,7 @@ pub(super) async fn cleanup_failed_pending_load(
 }
 
 /// The session's stored conversation (`get_messages`).
+#[allow(dead_code)] // only called by the superseded open_saved_session above
 async fn fetch_history(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
@@ -307,6 +309,7 @@ async fn fetch_history(
 /// The stored conversation as `session/update`s, in order. User text is
 /// a `user_message_chunk`; assistant and tool-result messages go through
 /// the live event mapping as the events their live turn streamed.
+#[allow(dead_code)] // test-only helper for fetch_history's update stream
 pub(super) fn history_updates(
     messages: &[Value],
     mapping: &mut WireMappingState,
@@ -344,6 +347,7 @@ pub(super) fn history_updates(
 
 /// The live events of one stored assistant message: its text and thinking
 /// as deltas, then a tool start per tool call.
+#[allow(dead_code)] // only called by the superseded fetch_history above
 fn assistant_events(message: &Value) -> Vec<Value> {
     let role = json!({ "role": "assistant" });
     let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);

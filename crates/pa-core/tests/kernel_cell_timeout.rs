@@ -287,6 +287,7 @@ async fn run_cells(
         queued_steering_probe: None,
         should_stop_after_turn: None,
         image_model_router: None,
+        session_mode: None,
     })
     .await
     .expect("create_session");

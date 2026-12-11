@@ -51,6 +51,7 @@ async fn queue_action_rows_serve_the_labeled_preview() {
             queue_visible: true,
             policy: TurnPolicy::Injected,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
         core.steering.push_back(QueuedItem {
             priority: QueuePriority::Human,
@@ -65,6 +66,7 @@ async fn queue_action_rows_serve_the_labeled_preview() {
             queue_visible: true,
             policy: TurnPolicy::Queued,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let response = worker.dispatch("update_snapshot", &json!({})).await;
@@ -160,6 +162,7 @@ fn queued_user_item(message: &str) -> QueuedItem {
         queue_visible: true,
         policy: TurnPolicy::Queued,
         forced_batch: false,
+        resume_pending_user_message: None,
     }
 }
 
@@ -506,6 +509,7 @@ async fn injected_continuations_mark_their_own_rider_only() {
             queue_visible: true,
             policy: TurnPolicy::Queued,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
         // The engine-minted continuation: injected and queue-invisible.
         core.follow_up.push_back(QueuedItem {
@@ -521,6 +525,7 @@ async fn injected_continuations_mark_their_own_rider_only() {
             queue_visible: false,
             policy: TurnPolicy::Injected,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
         // A visible injected row (the busy agent message shape) folds
         // by its TS label — the injected rider never flags it.
@@ -537,6 +542,7 @@ async fn injected_continuations_mark_their_own_rider_only() {
             queue_visible: true,
             policy: TurnPolicy::Injected,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let snapshot = {
@@ -569,6 +575,7 @@ async fn injected_continuations_mark_their_own_rider_only() {
             queue_visible: false,
             policy: TurnPolicy::Injected,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let snapshot = {
@@ -606,6 +613,7 @@ async fn injected_continuations_still_project_their_lane_text() {
             queue_visible: false,
             policy: TurnPolicy::Injected,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let snapshot = {
@@ -653,6 +661,7 @@ async fn queued_inbox_notices_mark_their_own_rider() {
             queue_visible: true,
             policy: TurnPolicy::Queued,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
         // The busy-queued arrival row: its custom twin IS the provenance.
         core.steering.push_back(QueuedItem {
@@ -668,6 +677,7 @@ async fn queued_inbox_notices_mark_their_own_rider() {
             queue_visible: true,
             policy: TurnPolicy::Queued,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let snapshot = {
@@ -722,6 +732,7 @@ async fn an_idle_inbox_notice_rides_only_the_inbox_rider() {
             queue_visible: false,
             policy: TurnPolicy::Injected,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let snapshot = {

@@ -10,7 +10,9 @@
 use serde::Deserialize as _;
 use serde_json::{json, Value};
 
-use super::meta::{prime_agent_meta, PrimeAgentCompactionMeta, PrimeAgentSessionMeta};
+use super::meta::{
+    prime_agent_meta, PrimeAgentAutoRetryMeta, PrimeAgentCompactionMeta, PrimeAgentSessionMeta,
+};
 use super::types::{AcpCost, AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
 
 /// Correlates streamed chunks with their owning assistant message (the
@@ -235,6 +237,7 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 status: Some(AcpToolStatus::InProgress),
                 content: Some(vec![super::types::ToolCallContent::new(text)]),
                 meta: None,
+                blocked: None,
             }]
         }
         "tool_execution_end" => {
@@ -253,6 +256,11 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 content_blocks.push(super::types::ToolCallContent::new(text));
             }
             content_blocks.extend(tool_result_images(result));
+            let blocked = event
+                .get("result")
+                .and_then(|r| r.get("details"))
+                .and_then(|d| d.get("blocked"))
+                .and_then(Value::as_bool);
             let rich = ipython_rich_output(result);
             let update = AcpSessionUpdate::ToolCallUpdate {
                 tool_call_id,
@@ -268,6 +276,11 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                         ..Default::default()
                     })
                 }),
+                blocked: if blocked.unwrap_or(false) {
+                    Some(true)
+                } else {
+                    None
+                },
             };
             vec![update]
         }
@@ -303,6 +316,7 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 status: Some(AcpToolStatus::InProgress),
                 content: Some(vec![super::types::ToolCallContent::new(chunk)]),
                 meta: None,
+                blocked: None,
             }]
         }
         "bash_end" => {
@@ -327,11 +341,12 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 }),
                 content: None,
                 meta: None,
+                blocked: None,
             }]
         }
         "goal_update" => {
             let goal = event.get("goal");
-            vec![AcpSessionUpdate::SessionInfoUpdate {
+            let mut updates = vec![AcpSessionUpdate::SessionInfoUpdate {
                 meta: prime_agent_meta(&PrimeAgentSessionMeta {
                     goal: Some(super::meta::PrimeAgentGoalMeta {
                         status: goal
@@ -352,7 +367,32 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                     }),
                     ..Default::default()
                 }),
-            }]
+            }];
+            // The goal's objective is the plan's content; the goal's status
+            // maps to the plan entry status (complete→completed, active→
+            // in_progress, anything else→pending). A goal without an
+            // objective carries no plan entry.
+            if let Some(objective) = goal
+                .and_then(|goal| goal.get("objective"))
+                .and_then(Value::as_str)
+                .filter(|objective| !objective.is_empty())
+            {
+                let status = goal
+                    .and_then(|goal| goal.get("status"))
+                    .and_then(Value::as_str);
+                let plan_status = match status {
+                    Some("complete") => super::types::PlanEntryStatus::Completed,
+                    Some("active") => super::types::PlanEntryStatus::InProgress,
+                    _ => super::types::PlanEntryStatus::Pending,
+                };
+                updates.push(AcpSessionUpdate::Plan {
+                    entries: vec![super::types::PlanEntry {
+                        content: objective.to_string(),
+                        status: Some(plan_status),
+                    }],
+                });
+            }
+            updates
         }
         "compaction_end" => {
             let result = event.get("result");
@@ -402,6 +442,25 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                             .and_then(|child| child.get("error"))
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        progress_note: child
+                            .and_then(|child| child.get("progressNote"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        activity: child
+                            .and_then(|child| child.get("activity"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        answer_preview: child
+                            .and_then(|child| child.get("answerPreview"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        recap: child
+                            .and_then(|child| child.get("recap"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        last_activity_at: child
+                            .and_then(|child| child.get("lastActivityAt"))
+                            .and_then(Value::as_u64),
                     }]),
                     ..Default::default()
                 }),
@@ -478,6 +537,60 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                             .and_then(|message| message.get("deliveryStatus"))
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                    }),
+                    ..Default::default()
+                }),
+            }]
+        }
+        // Provider auto-retry: the session loop is waiting on a retry timer
+        // (PRIME-55). Publish the loop state so a client can show "retrying"
+        // instead of silence.
+        "auto_retry_start" => {
+            let attempt = event.get("attempt").and_then(Value::as_u64);
+            let max_attempts = event.get("maxAttempts").and_then(Value::as_u64);
+            let delay_ms = event.get("delayMs").and_then(Value::as_u64);
+            let reason = event.get("reason").and_then(Value::as_str);
+            let backup_model = event.get("backupModel").and_then(Value::as_str);
+            let error_message = event.get("errorMessage").and_then(Value::as_str);
+            vec![AcpSessionUpdate::SessionInfoUpdate {
+                meta: prime_agent_meta(&PrimeAgentSessionMeta {
+                    auto_retry: Some(PrimeAgentAutoRetryMeta {
+                        phase: "waiting".to_string(),
+                        attempt: attempt.map(|v| v as u32),
+                        max_attempts: max_attempts.map(|v| v as u32),
+                        delay_ms: delay_ms,
+                        reason: reason.map(str::to_string),
+                        backup_model: backup_model.map(str::to_string),
+                        restored_model: None,
+                        error_message: error_message.map(str::to_string),
+                    }),
+                    ..Default::default()
+                }),
+            }]
+        }
+        "auto_retry_end" => {
+            let success = event
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let attempt = event.get("attempt").and_then(Value::as_u64);
+            let final_error = event.get("finalError").and_then(Value::as_str);
+            let restored_model = event.get("restoredModel").and_then(Value::as_str);
+            vec![AcpSessionUpdate::SessionInfoUpdate {
+                meta: prime_agent_meta(&PrimeAgentSessionMeta {
+                    auto_retry: Some(PrimeAgentAutoRetryMeta {
+                        phase: if success {
+                            "recovered".to_string()
+                        } else {
+                            "exhausted".to_string()
+                        },
+                        attempt: attempt.map(|v| v as u32),
+                        max_attempts: None,
+                        delay_ms: None,
+                        reason: None,
+                        backup_model: None,
+                        restored_model: restored_model.map(str::to_string),
+                        error_message: final_error.map(str::to_string),
                     }),
                     ..Default::default()
                 }),
@@ -645,7 +758,8 @@ mod tests {
     #[test]
     fn goal_update_maps_to_the_namespaced_goal_meta() {
         // The GoalState fields the meta carries,
-        // nothing else.
+        // nothing else. The same event also emits a `plan` update
+        // whose single entry's content is the goal objective.
         let mut state = WireMappingState::default();
         let updates = wire_updates(
             &json!({
@@ -663,11 +777,11 @@ mod tests {
             }),
             &mut state,
         );
-        assert_eq!(updates.len(), 1);
-        let value = serde_json::to_value(&updates[0]).unwrap();
-        assert_eq!(value["sessionUpdate"], "session_info_update");
+        assert_eq!(updates.len(), 2);
+        let session_info = serde_json::to_value(&updates[0]).unwrap();
+        assert_eq!(session_info["sessionUpdate"], "session_info_update");
         assert_eq!(
-            value["_meta"]["ai.primeintellect.prime-agent"]["goal"],
+            session_info["_meta"]["ai.primeintellect.prime-agent"]["goal"],
             json!({
                 "status": "active",
                 "objective": "Name a river",
@@ -675,6 +789,10 @@ mod tests {
                 "tokensUsed": 0,
             })
         );
+        let plan = serde_json::to_value(&updates[1]).unwrap();
+        assert_eq!(plan["sessionUpdate"], "plan");
+        assert_eq!(plan["entries"][0]["content"], "Name a river");
+        assert_eq!(plan["entries"][0]["status"], "in_progress");
     }
 
     #[test]
@@ -686,7 +804,6 @@ mod tests {
             "turn_end",
             "agent_begin",
             "session_action_update",
-            "auto_retry_start",
         ] {
             let updates = wire_updates(
                 &json!({ "type": event_type, "message": { "role": "user" } }),
@@ -742,6 +859,91 @@ mod tests {
         assert_eq!(
             value["_meta"]["ai.primeintellect.prime-agent"]["compaction"],
             json!({ "tokensBefore": 4200, "summary": "a summary" })
+        );
+    }
+
+    #[test]
+    fn goal_update_publishes_a_plan_entry_besides_the_session_info() {
+        // A goal with an objective emits both the session_info_update
+        // (namespaced goal meta) and a `plan` update whose single entry
+        // carries the objective as content and a status derived from the
+        // goal status (active -> in_progress, complete -> completed, else
+        // pending). A goal without an objective emits only the session
+        // info update.
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "goal_update",
+                "goal": {
+                    "active": true,
+                    "status": "active",
+                    "goalId": "g-plan",
+                    "objective": "Ship the plan feature",
+                    "tokenBudget": 1000,
+                    "tokensUsed": 250,
+                    "timeUsedSeconds": 0,
+                    "continuationsUsed": 0,
+                },
+            }),
+            &mut state,
+        );
+        let plan_updates: Vec<&AcpSessionUpdate> = updates
+            .iter()
+            .filter(|update| serde_json::to_value(update).unwrap()["sessionUpdate"] == "plan")
+            .collect();
+        assert_eq!(plan_updates.len(), 1);
+        let plan = serde_json::to_value(plan_updates[0]).unwrap();
+        assert_eq!(plan["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["entries"][0]["content"], "Ship the plan feature");
+        assert_eq!(plan["entries"][0]["status"], "in_progress");
+
+        // A completed goal maps its objective to a completed plan entry.
+        let updates = wire_updates(
+            &json!({
+                "type": "goal_update",
+                "goal": {
+                    "active": false,
+                    "status": "complete",
+                    "goalId": "g-plan",
+                    "objective": "Ship the plan feature",
+                    "tokenBudget": 1000,
+                    "tokensUsed": 1000,
+                    "timeUsedSeconds": 30,
+                    "continuationsUsed": 1,
+                },
+            }),
+            &mut state,
+        );
+        let plan = serde_json::to_value(
+            updates
+                .iter()
+                .find(|update| serde_json::to_value(update).unwrap()["sessionUpdate"] == "plan")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan["entries"][0]["status"], "completed");
+
+        // A goal without an objective emits no plan update.
+        let updates = wire_updates(
+            &json!({
+                "type": "goal_update",
+                "goal": {
+                    "active": false,
+                    "status": "idle",
+                    "tokensUsed": 0,
+                    "timeUsedSeconds": 0,
+                    "continuationsUsed": 0,
+                },
+            }),
+            &mut state,
+        );
+        let plan_updates: Vec<&AcpSessionUpdate> = updates
+            .iter()
+            .filter(|update| serde_json::to_value(update).unwrap()["sessionUpdate"] == "plan")
+            .collect();
+        assert!(
+            plan_updates.is_empty(),
+            "no plan entry without an objective"
         );
     }
 
@@ -906,6 +1108,82 @@ mod tests {
     }
 
     #[test]
+    fn auto_retry_start_surfaces_waiting_metadata() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "auto_retry_start",
+                "attempt": 2,
+                "maxAttempts": 3,
+                "delayMs": 8000,
+                "reason": "unavailable",
+                "errorMessage": "503 Service temporarily unavailable",
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        let value = updates[0].to_bare_value();
+        assert_eq!(value["sessionUpdate"], "session_info_update");
+        assert_eq!(
+            namespaced(&updates[0])["autoRetry"],
+            json!({
+                "phase": "waiting",
+                "attempt": 2,
+                "maxAttempts": 3,
+                "delayMs": 8000,
+                "reason": "unavailable",
+                "errorMessage": "503 Service temporarily unavailable",
+            })
+        );
+    }
+
+    #[test]
+    fn auto_retry_end_success_surfaces_recovered() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "auto_retry_end",
+                "success": true,
+                "attempt": 2,
+                "restoredModel": "openai/gpt-5",
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            namespaced(&updates[0])["autoRetry"],
+            json!({
+                "phase": "recovered",
+                "attempt": 2,
+                "restoredModel": "openai/gpt-5",
+            })
+        );
+    }
+
+    #[test]
+    fn auto_retry_end_failure_surfaces_exhausted() {
+        let mut state = WireMappingState::default();
+        let updates = wire_updates(
+            &json!({
+                "type": "auto_retry_end",
+                "success": false,
+                "attempt": 3,
+                "finalError": "retry exhausted",
+            }),
+            &mut state,
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            namespaced(&updates[0])["autoRetry"],
+            json!({
+                "phase": "exhausted",
+                "attempt": 3,
+                "errorMessage": "retry exhausted",
+            })
+        );
+    }
+
+    #[test]
     fn ipython_sent_agent_message_maps_the_target_fallback() {
         let mut state = WireMappingState::default();
         let updates = wire_updates(
@@ -1049,8 +1327,7 @@ mod tests {
                 "toolCallId": "py-1",
                 "partialResult": {
                     "content": [{ "type": "text", "text": "hello stdout\n" }],
-                    "details": { "status": "ok" },
-                },
+                    "details": { "status": "ok" },                },
             }),
             &mut state,
         );

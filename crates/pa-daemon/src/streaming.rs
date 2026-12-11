@@ -383,7 +383,6 @@ mod tests {
             2,
             &pump
         ));
-
         let flushed = session_event_of(&rx.try_recv().unwrap());
         assert_eq!(
             flushed["event"]["assistantMessageEvent"]["type"],

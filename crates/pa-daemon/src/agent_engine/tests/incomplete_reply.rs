@@ -90,6 +90,7 @@ fn run_request(
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -104,6 +105,7 @@ fn run_request(
             source: "user".to_string(),
             agent_message_id: None,
             custom_message,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -316,6 +318,7 @@ fn run_prompts_with_settings(
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -334,6 +337,7 @@ fn run_prompts_with_settings(
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -663,6 +667,7 @@ fn persistent_bloated_empty_replies_fail_with_the_recorded_error() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {

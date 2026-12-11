@@ -10,6 +10,13 @@ use super::{
     TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
 };
 
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl SessionEngine for AgentSessionEngine {
     /// Withdraw the queued minted goal-context turns so a state change leaves nothing stale to run.
     fn purge_queued_goal_contexts(&self) {
@@ -155,6 +162,7 @@ impl SessionEngine for AgentSessionEngine {
                     source: "user".to_string(),
                     agent_message_id: None,
                     custom_message: Some(crate::session_commands::custom_message_value(&message)),
+                    resume_pending_user_message: None,
                 },
                 goal_update,
                 pending_handle,
@@ -573,6 +581,16 @@ impl SessionEngine for AgentSessionEngine {
         Some(self.effective_thinking().wire_name().to_string())
     }
 
+    fn session_mode(&self) -> Option<String> {
+        let session = self.session.try_lock().ok()?;
+        session
+            .as_deref()
+            .and_then(|core| core.session_mode.lock().ok())
+            .map(|state| state.mode)
+            .map(|mode| mode.map(|m| m.label().to_string()))
+            .flatten()
+    }
+
     /// The built session's assembled prompt (the export embeds it).
     fn export_system_prompt(
         &self,
@@ -638,6 +656,8 @@ impl SessionEngine for AgentSessionEngine {
             "api": model.api,
             "provider": model.provider,
             "reasoning": model.reasoning,
+            // TS `toConnectionModel` returns the whole model; the ACP seeder reads `model.contextWindow`.
+            "contextWindow": model.context_window,
         }))
     }
 
@@ -1430,6 +1450,18 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
+    fn resolve_rlm_mirror_admission<'a>(
+        &'a self,
+        child_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            match &self.children {
+                Some(children) => children.resolve_mirror_admission(child_id).await,
+                None => false,
+            }
+        })
+    }
+
     fn set_rlm_max_depth(&self, max_depth: u64, global: bool) -> anyhow::Result<Value> {
         if let Some(children) = &self.children {
             children.set_rlm_max_depth(max_depth.min(u64::from(u32::MAX)) as u32);
@@ -1464,17 +1496,26 @@ impl SessionEngine for AgentSessionEngine {
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) {
         let mut emit = self.goal_tracking_emit(emit);
-        // The admitted user row carries the skill-expanded text (the
-        // transcript renders the skill card).
-        if request.message.starts_with("/skill:") {
-            request.message = self.expand_skill_submission(&request.message);
+        // The accepted-turn row carries the skill-expanded text (the
+        // transcript renders the skill card). PRIME-59 also expands bare
+        // /<skill-name> submissions, so the gate must match the expansion
+        // grammar, not only the explicit /skill: prefix — otherwise the
+        // persisted row diverges from the admitted row and the PRIME-55
+        // dangling-tail resume never matches the expanded tail.
+        if request.message.starts_with('/') {
+            let expanded = self.expand_skill_submission(&request.message);
+            if expanded != request.message {
+                request.message = expanded;
+            }
         }
-        // The batched rows expand in place before admission: the core's
-        // batch admission re-expands each row itself, so the raw command must
-        // never reach it.
+        // The batched rows expand in place BEFORE the accepted rows emit:
+        // the core's batch admission re-expands each row itself, so the raw
         for row in &mut request.batch {
-            if row.text.starts_with("/skill:") {
-                row.text = self.expand_skill_submission(&row.text);
+            if row.text.starts_with('/') {
+                let expanded = self.expand_skill_submission(&row.text);
+                if expanded != row.text {
+                    row.text = expanded;
+                }
             }
         }
         // Session commands never admit a model turn or record a user row
@@ -1483,6 +1524,12 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(command) =
             crate::session_commands::parse_prompt_session_command(&request.message)
         {
+            let mode_before = if matches!(command.name, "ask" | "plan" | "code" | "debug" | "exit")
+            {
+                self.session_mode()
+            } else {
+                None
+            };
             let Some(execution) = crate::session_commands::run_session_command(
                 self,
                 &command,
@@ -1494,6 +1541,12 @@ impl SessionEngine for AgentSessionEngine {
             if let Some(error) = &execution.error {
                 emit(EngineEvent::Done(Err(error.clone())));
                 return;
+            }
+            if matches!(command.name, "ask" | "plan" | "code" | "debug" | "exit") {
+                let mode_after = self.session_mode();
+                if mode_before != mode_after {
+                    emit(EngineEvent::ModeChanged { mode: mode_after });
+                }
             }
             // A goal start/resume schedules its continuation context as the
             // turn (an injected custom row): the durable pair precedes the
@@ -1560,14 +1613,67 @@ impl SessionEngine for AgentSessionEngine {
             }
             None => None,
         };
-        // An injected custom row is host-emitted here. User rows come from the
-        // core's MessageEnd after admission (`run_turn_once`), so a prompt that
-        // fails before admission leaves no row.
-        if let Some(parsed) = &injected {
-            if !emit(EngineEvent::CustomMessage(
-                crate::session_commands::custom_message_value(parsed),
-            )) {
+        // A recovery re-issue may resume a dangling turn: the previous
+        // attempt already appended this exact user message, and re-appending
+        // it would duplicate the turn in the transcript (PRIME-55). Reuse
+        // the transcript tail so the turn runs without a second append.
+        let resume_tail = request.resume_pending_user_message == Some(true)
+            && request.custom_message.is_none()
+            && request.batch.is_empty()
+            && self.dangling_user_message_tail(&request.message);
+        // The accepted turn row: an injected custom row replaces the user
+        // message; the plain turn records the accepted row, images after.
+        // A resumed turn skips the accepted row — the transcript already
+        // holds it.
+        if !resume_tail {
+            // The injected row the client sees IS the parsed row (one
+            // normalized representation): the frames carry exactly what the
+            // model context holds, a default-filled clock included.
+            let accepted = if let Some(parsed) = &injected {
+                EngineEvent::CustomMessage(crate::session_commands::custom_message_value(parsed))
+            } else {
+                let mut content = vec![json!({ "type": "text", "text": request.message })];
+                for image in &request.images {
+                    let mut block = match serde_json::to_value(image) {
+                        Ok(Value::Object(block)) => Value::Object(block),
+                        _ => continue,
+                    };
+                    if let Some(object) = block.as_object_mut() {
+                        object.insert("type".to_string(), json!("image"));
+                    }
+                    content.push(block);
+                }
+                EngineEvent::UserMessage(json!({
+                    "role": "user",
+                    "content": content,
+                    "timestamp": now_millis(),
+                }))
+            };
+            if !emit(accepted) {
                 return;
+            }
+            // The batched co-delivery rows: one accepted user row per batched
+            // message, in delivery order, already expanded above.
+            for row in &request.batch {
+                let text = row.text.clone();
+                let mut content = vec![json!({ "type": "text", "text": text })];
+                for image in &row.images {
+                    let mut block = match serde_json::to_value(image) {
+                        Ok(Value::Object(block)) => Value::Object(block),
+                        _ => continue,
+                    };
+                    if let Some(object) = block.as_object_mut() {
+                        object.insert("type".to_string(), json!("image"));
+                    }
+                    content.push(block);
+                }
+                if !emit(EngineEvent::UserMessage(json!({
+                    "role": "user",
+                    "content": content,
+                    "timestamp": now_millis(),
+                }))) {
+                    return;
+                }
             }
         }
         let turn_prompt = match injected {

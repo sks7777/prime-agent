@@ -198,6 +198,80 @@ impl Drop for KernelEnvOverride {
     }
 }
 
+/// Scrub ambient provider API key env vars for model-resolution tests
+/// that must not see real credentials. Restores on drop under the
+/// crate-wide env lock.
+#[cfg(test)]
+pub(crate) struct ScrubbedProviderEnv {
+    saved: Vec<(String, Option<String>)>,
+    _env_lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ScrubbedProviderEnv {
+    pub(crate) fn acquire() -> Self {
+        let env_lock = TELEMETRY_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vars = [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GEMINI_ACCESS_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "MISTRAL_API_KEY",
+            "FIREWORKS_API_KEY",
+            "PERPLEXITY_API_KEY",
+            "COHERE_API_KEY",
+            "TOGETHER_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "GOOGLE_CLOUD_API_KEY",
+            "CEREBRAS_API_KEY",
+            "MOONSHOT_API_KEY",
+            "MINIMAX_API_KEY",
+            "MINIMAX_CN_API_KEY",
+            "HF_TOKEN",
+            "COPILOT_GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "PRIME_API_KEY",
+            "KIMI_API_KEY",
+            "CLOUDFLARE_API_KEY",
+            "AI_GATEWAY_API_KEY",
+            "ZAI_API_KEY",
+            "OPENCODE_API_KEY",
+            "XIAOMI_API_KEY",
+        ];
+        let saved = vars
+            .iter()
+            .map(|key| ((*key).to_string(), std::env::var(key).ok()))
+            .collect::<Vec<_>>();
+        for (key, _) in &saved {
+            std::env::remove_var(key);
+        }
+        ScrubbedProviderEnv {
+            saved,
+            _env_lock: env_lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScrubbedProviderEnv {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 /// The kernel python for the live-kernel tests (skipped without one).
 #[cfg(test)]
 pub(crate) fn live_kernel_python() -> Option<std::path::PathBuf> {

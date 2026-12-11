@@ -87,6 +87,7 @@ fn live_auth_engine_with_oauth(
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .expect("engine");
     if let Some(oauth) = request_auth_oauth {
@@ -302,6 +303,7 @@ fn an_explicit_key_without_a_provider_binds_after_the_restore() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .expect("engine");
     engine.configure_create_model(EngineModelSelection {
@@ -781,6 +783,7 @@ fn run_live_prompt(engine: &AgentSessionEngine) -> Vec<EngineEvent> {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -1499,6 +1502,7 @@ fn missing_api_key_preflight_points_at_shipped_readme() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let mut events = Vec::new();

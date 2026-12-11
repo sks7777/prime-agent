@@ -666,6 +666,13 @@ impl Supervisor {
             .reuse_live_worker_for_create(command, &client_id)
             .await?
         {
+            // A reusing ACP bridge take over the resident's bridge
+            // identity: the recorded bridge client drives the
+            // disconnect cleanup and the orphan sweep, so a stale id
+            // from a reaped bridge would passivate the worker out from
+            // under this live bridge (PRIMER-6 review finding).
+            self.reassign_acp_bridge_for_reuse(command, &client_id)
+                .await;
             return Ok(summary);
         }
         // TS `createRlmSubagentRuntime` (#2396): the sibling name is held under a daemon-wide
@@ -681,10 +688,24 @@ impl Supervisor {
         // Only a `client_owned`-lifecycle create is client-owned; unspecified and `Resident`
         // are unowned. RLM child spawns declare `Resident`, so a spawned child never
         // inherits the client's ownership (an owned child's rows would die with a stop).
-        let create_lifecycle = match command {
-            DaemonCommand::Create { lifecycle, .. } => *lifecycle,
-            _ => None,
+        let (create_lifecycle, create_config, create_rest) = match command {
+            DaemonCommand::Create {
+                lifecycle,
+                config,
+                rest,
+                ..
+            } => (*lifecycle, config.as_ref(), Some(rest)),
+            _ => (None, None, None),
         };
+        // The live create nests its session flags under `config`; the
+        // durable replay (update restore, respawn) flattens the same keys
+        // into the command's top-level rest. Both shapes must classify an
+        // ACP bridge session, or a restored ACP worker relaunches
+        // unowned and re-holds its session lease past a dead bridge.
+        let _execution_mode = create_config
+            .and_then(|config| config.get("executionMode"))
+            .or_else(|| create_rest.and_then(|rest| rest.get("executionMode")))
+            .and_then(serde_json::Value::as_str);
         let owner_client_id = match create_lifecycle {
             Some(DaemonSessionLifecycle::ClientOwned) => Some(client_id),
             _ => None,
@@ -738,6 +759,50 @@ impl Supervisor {
         }
         drop(opening_guard);
         Ok(summary)
+    }
+
+    /// Transfer an ACP bridge resident's bridge identity to a reusing ACP
+    /// create's client (the reuse seam never touches the descriptor, so a
+    /// reaped bridge's id would otherwise drive the disconnect cleanup and
+    /// the orphan sweep against a worker the new bridge now serves).
+    async fn reassign_acp_bridge_for_reuse(
+        self: &Arc<Self>,
+        command: &DaemonCommand,
+        client_id: &str,
+    ) {
+        let DaemonCommand::Create {
+            lifecycle,
+            config,
+            rest,
+            ..
+        } = command
+        else {
+            return;
+        };
+        // Only an ACP bridge create takes over: an interactive or RLM
+        // reuse must not clear the bridge identity that still owns the
+        // worker's prompt-lifetime.
+        let execution_mode = config
+            .as_ref()
+            .and_then(|config| config.get("executionMode"))
+            .or_else(|| rest.get("executionMode"))
+            .and_then(serde_json::Value::as_str);
+        if execution_mode != Some("acp") || *lifecycle == Some(DaemonSessionLifecycle::ClientOwned)
+        {
+            return;
+        }
+        let Ok(Some(path)) = crate::create_reuse::create_target_file(command) else {
+            return;
+        };
+        let path_text = path.to_string_lossy().to_string();
+        for resident in self.registry.list_by_session_file(&path_text).await {
+            let mut descriptor = resident.descriptor.lock().await;
+            if descriptor.acp_client_id.as_deref() == Some(client_id) {
+                continue;
+            }
+            descriptor.acp_client_id = Some(client_id.to_string());
+            let _ = crate::descriptor::persist_worker(&resident.descriptor_path, &descriptor);
+        }
     }
 
     async fn assert_session_name_available(self: &Arc<Self>, name: &str) -> Result<()> {

@@ -85,6 +85,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_bash",
     "cancel_rlm_child",
     "delete_rlm_subagent",
+    "resolve_rlm_mirror_admission",
     "wait_for_idle",
     "wait_for_headless_completion",
     "get_session_header",
@@ -695,6 +696,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::DeleteRlmSubagent {
             active_session_id, ..
         }
+        | DaemonCommand::ResolveRlmMirrorAdmission {
+            active_session_id, ..
+        }
         | DaemonCommand::WaitForIdle {
             active_session_id, ..
         }
@@ -786,6 +790,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::SetModel {
+            active_session_id, ..
+        }
+        | DaemonCommand::SetMode {
             active_session_id, ..
         }
         | DaemonCommand::CycleModel {
@@ -950,7 +957,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::Restart { .. }
-        | DaemonCommand::Shutdown { .. } => None,
+        | DaemonCommand::Shutdown { .. }
+        | DaemonCommand::TriggerOrphanSweep { .. }
+        | DaemonCommand::PassivateFileHolder { .. } => None,
     }
 }
 
@@ -1006,6 +1015,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::CancelRlmChild { .. } => "cancel_rlm_child",
         DaemonCommand::FactoryActivity { .. } => "factory_activity",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
+        DaemonCommand::ResolveRlmMirrorAdmission { .. } => "resolve_rlm_mirror_admission",
         DaemonCommand::WaitForIdle { .. } => "wait_for_idle",
         DaemonCommand::WaitForHeadlessCompletion { .. } => "wait_for_headless_completion",
         DaemonCommand::GetSessionHeader { .. } => "get_session_header",
@@ -1040,6 +1050,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HeartbeatSet { .. } => "heartbeat_set",
         DaemonCommand::HeartbeatUpdate { .. } => "heartbeat_update",
         DaemonCommand::SetModel { .. } => "set_model",
+        DaemonCommand::SetMode { .. } => "set_mode",
         DaemonCommand::CycleModel { .. } => "cycle_model",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
         DaemonCommand::SetServiceTier { .. } => "set_service_tier",
@@ -1085,6 +1096,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::Restart { .. } => "restart",
         DaemonCommand::Shutdown { .. } => "shutdown",
         DaemonCommand::WorkerRegister { .. } => "worker_register",
+        DaemonCommand::TriggerOrphanSweep { .. } => "trigger_orphan_sweep",
+        DaemonCommand::PassivateFileHolder { .. } => "passivate_file_holder",
     }
 }
 

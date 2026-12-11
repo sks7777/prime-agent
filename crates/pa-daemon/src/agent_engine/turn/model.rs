@@ -255,6 +255,7 @@ impl AgentSessionEngine {
             let agent_weak = std::sync::Arc::downgrade(&agent);
             let core = core.clone();
             let persistence = persistence.clone();
+            let provider_target = std::sync::Arc::clone(&self.provider_target);
             agent
                 .subscribe(move |event, _signal| {
                     let primary_state = primary_state.clone();
@@ -264,6 +265,7 @@ impl AgentSessionEngine {
                     let agent_weak = agent_weak.clone();
                     let core = core.clone();
                     let persistence = persistence.clone();
+                    let provider_target = provider_target.clone();
                     Box::pin(async move {
                         let pa_agent::types::AgentEvent::MessageEnd {
                             message:
@@ -637,8 +639,7 @@ impl AgentSessionEngine {
                     let persistence = persistence.clone();
                     let core = core.clone();
                     let primary_state = primary_state.clone();
-                    let turn_start_model = model.clone();
-                    let next = next.clone();
+                    let turn_start_model = model.clone();                    let next = next.clone();
                     async move {
                         // The stream's provider target and session model follow
                         // the switch under `reload_lock`, serialized with

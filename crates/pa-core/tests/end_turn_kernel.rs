@@ -212,6 +212,7 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         on_background_work_settled: None,
         bash_notice_wake: Some(wake),
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .expect("create_session");
@@ -250,9 +251,11 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         serialized.contains("turn ended"),
         "the tool result must carry the end-turn confirmation: {serialized}"
     );
+    // The namespace end_turn() returns None (the host reply is suppressed
+    // to avoid a stdout leak); the "turn ended" suffix is the confirmation.
     assert!(
-        serialized.contains("{'endedTurn': True}"),
-        "the cell must surface the host reply: {serialized}"
+        !serialized.contains("{'endedTurn': True}"),
+        "the namespace must not leak the host reply to stdout: {serialized}"
     );
 
     // The settled ruling's second half: the background job keeps running

@@ -138,6 +138,7 @@ impl Worker {
             context_usage: store.and_then(|store| {
                 crate::session_stats::store_context_usage(store, inputs.model_context_window)
             }),
+            mode: inputs.session_mode,
         }
     }
 
@@ -441,6 +442,7 @@ pub(crate) struct SummaryInputs {
     pub(crate) last_turn_error: Option<(String, i64)>,
     /// The active model's context window, when known.
     pub(crate) context_window: Option<u64>,
+    pub(crate) session_mode: Option<String>,
 }
 
 impl SummaryInputs {
@@ -485,6 +487,7 @@ impl SummaryInputs {
             progress_note: engine.progress_note(),
             last_turn_error: engine.last_turn_error(),
             context_window,
+            session_mode: engine.session_mode(),
         }
     }
 }
@@ -498,6 +501,7 @@ pub(crate) struct ConnectionStateInputs {
     is_bash_running: bool,
     goal: Value,
     model_context_window: Option<u64>,
+    session_mode: Option<String>,
 }
 
 impl ConnectionStateInputs {
@@ -535,6 +539,7 @@ impl ConnectionStateInputs {
             is_bash_running: user_bash.is_running(),
             goal: engine.goal_state_value(),
             model_context_window: details.model_context_window,
+            session_mode: engine.session_mode(),
         }
     }
 }
@@ -602,6 +607,7 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         session_name: store.and_then(|s| s.session_name().map(str::to_string)),
         cwd: core.cwd.clone(),
         thinking_level: Some(inputs.thinking_level),
+        mode: inputs.session_mode,
         is_streaming: streaming,
         is_compacting: compacting,
         is_quota_parked: Some(inputs.quota_parked),

@@ -380,6 +380,7 @@ mod tests {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap();
         let engine = std::sync::Arc::new(engine);
@@ -521,6 +522,7 @@ mod tests {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -584,6 +586,7 @@ mod tests {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -755,6 +758,7 @@ mod tests {
                 telemetry_disabled: Some(true),
                 cron_store: None,
                 queued_steering_probe: None,
+                session_mode: None,
             })
             .unwrap(),
         );
@@ -777,6 +781,7 @@ mod tests {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {

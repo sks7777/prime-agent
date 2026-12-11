@@ -166,6 +166,8 @@ fn assemble_breakdown(
             // A daemon root session's prompt: the cell wait budget arms.
             cell_wait_budget: true,
             can_spawn: true,
+            inside_bb: None,
+            session_mode: None,
         },
     );
     Ok((breakdown, model_prompts.errors))

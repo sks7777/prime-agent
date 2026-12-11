@@ -166,6 +166,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
             queue_visible: true,
             policy: TurnPolicy::Queued,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
         assert!(
             steering_cuts_run(&core, Some(&inbox)),
@@ -295,6 +296,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         queue_visible: true,
         policy: TurnPolicy::Queued,
         forced_batch: false,
+        resume_pending_user_message: None,
     });
     assert!(
         !steering_cuts_run(&core, Some(&inbox)),
@@ -313,6 +315,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         queue_visible: true,
         policy: TurnPolicy::Queued,
         forced_batch: false,
+        resume_pending_user_message: None,
     });
     assert!(
         steering_cuts_run(&core, Some(&inbox)),
@@ -412,6 +415,7 @@ async fn a_success_landing_in_a_turn_joins_it_or_is_held_after_it() {
         queue_visible: true,
         policy: TurnPolicy::Queued,
         forced_batch: false,
+        resume_pending_user_message: None,
     });
     assert_eq!(hold(&worker), None);
 }

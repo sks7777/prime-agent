@@ -22,7 +22,15 @@ use pa_types::platform::process::RecordedProcess;
 /// Which admission path publishes a fresh worker's passive family.
 pub(crate) enum RosterFamilySeedOwner {
     Create,
+    /// Reserved for the registration admission path (not yet wired in v0.10.7).
+    #[allow(dead_code)]
     Registration,
+}
+
+impl Default for RosterFamilySeedOwner {
+    fn default() -> Self {
+        Self::Create
+    }
 }
 
 impl Supervisor {
@@ -351,6 +359,7 @@ impl Supervisor {
             worker_instance_id: Some(uuid::Uuid::new_v4().to_string()),
             root_active_session_id: worker_id.clone(),
             owner_client_id,
+            acp_client_id: None,
             root_session_id: None,
             session_file: session_path.clone(),
             session_dir: session_dir.clone(),
@@ -936,6 +945,146 @@ impl Supervisor {
             );
         })
         .await;
+    }
+    pub(crate) async fn passivate_orphaned_workers(self: &Arc<Self>) {
+        for resident in self.registry.list().await {
+            let (owner, acp_client) = {
+                let descriptor = resident.descriptor.lock().await;
+                (
+                    descriptor.owner_client_id.clone(),
+                    descriptor.acp_client_id.clone(),
+                )
+            };
+            // The orphan criterion: a client-owned worker whose owner
+            // disconnected, or an ACP-bridge `Resident` worker whose
+            // bridge client disconnected (bb's host-daemon reaps idle
+            // bridge processes without stopping the daemon worker).
+            let orphaned = match (&owner, &acp_client) {
+                (Some(owner), _) => !self.client_connected(owner),
+                // A backfilled empty bridge id marks a pre-fix ACP session
+                // adopted after its bridge died: orphaned unless a live
+                // client attached (the subscribers guard below).
+                (None, Some(acp_client)) if acp_client.is_empty() => true,
+                (None, Some(acp_client)) => !self.client_connected(acp_client),
+                (None, None) => continue,
+            };
+            if !orphaned {
+                continue;
+            }
+            // The logged client id is client-chosen: newline-stripped like
+            // every other client-attribution log line (a chosen id must
+            // not forge attribution lines in the daemon log).
+            let lifetime = acp_client
+                .or(owner)
+                .expect("one client id is set")
+                .replace(['\n', '\r'], " ");
+            // The attached-client guard: a live client attached to the
+            // resident (routed attach, a reusing open) keeps it even when
+            // the recorded owner or bridge client is gone — the passivation
+            // would disconnect a client the orphan criterion never consulted.
+            if self
+                .session_subscribers
+                .has_subscribers(&resident.worker_id)
+            {
+                continue;
+            }
+            // The orphan criterion (above) already confirmed the worker's
+            // owner or ACP bridge client disconnected; the subscriber guard
+            // confirmed no live client is attached. In-flight permits from
+            // the dead client are stale — they release when the socket
+            // closure is processed, which may lag behind this sweep. Skip
+            // them only for a live client, not for a confirmed orphan.
+            match self.stop_worker_releasing(&resident, None).await {
+                Ok(()) => self.log_line(&format!(
+                    "session worker {} passivated by orphan sweep (client {lifetime} disconnected)",
+                    resident.worker_id,
+                )),
+                Err(error) => self.log_line(&format!(
+                    "orphan sweep: could not passivate worker {}: {error:#}",
+                    resident.worker_id,
+                )),
+            }
+        }
+    }
+
+    pub(crate) async fn handle_passivate_file_holder(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+        session_path: Option<&str>,
+    ) -> DaemonResponse {
+        let Some(session_path) = session_path.filter(|path| !path.is_empty()) else {
+            return response_failure(
+                Some(command_id),
+                type_name,
+                "passivate_file_holder requires a session path",
+                None,
+            );
+        };
+        for resident in self.registry.list_by_session_file(session_path).await {
+            // A subscribed session has a live client: the holder is not
+            // unattended, and stopping it would disconnect that client.
+            if self
+                .session_subscribers
+                .has_subscribers(&resident.worker_id)
+            {
+                continue;
+            }
+            // Only passivate if the worker's ACP bridge client (or owner)
+            // is actually disconnected — a live client with no subscribers
+            // and a saturated inflight must not be stopped. The caller
+            // (session/load's foreign-holder retry) already knows the lease
+            // is held by another worker; this check confirms that worker is
+            // unattended before force-stopping it.
+            let (owner, acp_client) = {
+                let descriptor = resident.descriptor.lock().await;
+                (
+                    descriptor.owner_client_id.clone(),
+                    descriptor.acp_client_id.clone(),
+                )
+            };
+            let live = match (&owner, &acp_client) {
+                (Some(owner), _) => self.client_connected(owner),
+                (None, Some(acp_client)) => self.client_connected(acp_client),
+                (None, None) => false,
+            };
+            if live {
+                continue;
+            }
+            // The orphan and subscriber guards confirmed no live client is
+            // attached. In-flight permits from the dead client are stale
+            // (they release when the socket closure processes, which may
+            // lag behind this call). Stopping the worker despite them is
+            // correct — the dead client's routes complete with errors,
+            // not duplicate work.
+            match self.stop_worker_releasing(&resident, None).await {
+                Ok(()) => {
+                    self.log_line(&format!(
+                        "session worker {} passivated as the unattended holder of {session_path}",
+                        resident.worker_id,
+                    ));
+                    return response_success(Some(command_id), type_name, None);
+                }
+                Err(error) => {
+                    return response_failure(
+                        Some(command_id),
+                        type_name,
+                        &format!("could not passivate the file holder: {error:#}"),
+                        None,
+                    );
+                }
+            }
+        }
+        response_success(Some(command_id), type_name, None)
+    }
+
+    pub(crate) async fn handle_orphan_sweep(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+    ) -> DaemonResponse {
+        self.passivate_orphaned_workers().await;
+        response_success(Some(command_id), type_name, None)
     }
 }
 

@@ -99,8 +99,10 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             thinking: None,
             kind: pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: None,
+            bb_mirror: None,
         })
         .await
         .expect("spawn first child");
@@ -112,8 +114,10 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             thinking: None,
             kind: pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: None,
+            bb_mirror: None,
         })
         .await
         .expect("spawn second child");

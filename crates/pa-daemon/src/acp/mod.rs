@@ -6,6 +6,7 @@ mod jsonrpc;
 mod mcp;
 mod meta;
 mod producer;
+pub mod session_registry;
 mod sessions;
 mod types;
 mod wire_config;
@@ -67,7 +68,7 @@ fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
 /// Two paths are the same cwd when their canonical forms match, or when they
 /// are the same directory on disk (dev/inode) — the bind-mount and
 /// case-normalized-FS cases a lexical comparison misses.
-fn same_cwd(requested: &Path, actual: &Path) -> bool {
+pub(crate) fn same_cwd(requested: &Path, actual: &Path) -> bool {
     let canonical = |path: &Path| -> PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     };

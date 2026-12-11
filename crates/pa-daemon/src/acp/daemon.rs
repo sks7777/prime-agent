@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pa_types::daemon::{
-    DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType, DaemonProtocolInfo,
-    DaemonResponse, DaemonSessionLifecycle, DAEMON_PROTOCOL_NAME, DAEMON_PROTOCOL_VERSION,
+    DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType, DaemonErrorInfo,
+    DaemonProtocolInfo, DaemonResponse, DaemonSessionLifecycle, DAEMON_PROTOCOL_NAME,
+    DAEMON_PROTOCOL_VERSION,
 };
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -41,6 +42,11 @@ use super::wire_config::{
     handle_set_config_option, picker_options_from_state, refresh_wire_config, HostedConfig,
 };
 use super::wire_events::{self, WireMappingState};
+
+/// Bounded wait for a daemon restart during prompt recovery (PRIME-55).
+const PROMPT_RECOVERY_MAX_WAIT_MS: u64 = 180_000;
+/// Poll interval for the daemon socket during prompt recovery.
+const PROMPT_RECOVERY_PROBE_MS: u64 = 2_000;
 
 /// Response timeout for session-scoped commands.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -330,6 +336,7 @@ pub struct DaemonAcpOptions {
 pub(crate) struct DaemonBinding {
     pub(crate) active_session_id: String,
     /// The durable prime-agent session id, which is also the ACP session id.
+    #[allow(dead_code)] // PRIME-24: the mirror rebind path reads it (not yet wired)
     pub(crate) session_id: String,
     /// The session's working directory: MCP stdio servers start in it and
     /// the cwd-mismatch meta reports it.
@@ -370,6 +377,9 @@ pub(crate) struct HostedSession {
     /// lock is held across a steering request, so one session's steering
     /// requests run one at a time.
     steering: Arc<Mutex<HashMap<String, String>>>,
+    #[allow(dead_code)]
+    // PRIME-24: set on rebind attempt, read by the mirror settle path (not yet wired)
+    mirror_rebind_attempted: bool,
 }
 
 struct ActiveTurn {
@@ -397,6 +407,10 @@ pub(crate) struct DaemonAcpState {
     pub(crate) closed_input_pause_id: Option<String>,
     pub(crate) closed_input_pause_key: Option<String>,
     pub(crate) mcp_server_names: Vec<String>,
+    /// Set when a graceful `session_closed{shutdown}` arrived: the ACP
+    /// connection rides out the shutdown and re-attaches on the
+    /// replacement daemon (PRIME-55).
+    pub(crate) shutdown_recovery_pending: bool,
 }
 
 /// Serve the daemon-attached ACP mode until stdin closes. The caller
@@ -527,11 +541,14 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         // frame's handler).
         match frame_order_prefix(&incoming, &state).await {
             FrameOrder::Spawn => {
-                // `session/new` and `session/load` settle before the next
-                // frame is read, so EOF's teardown always sees the session
-                // and binding they install.
-                if matches!(&incoming, Incoming::Request { method, .. } if method == "session/new" || method == "session/load")
-                {
+                // `session/new`, `session/load`, and `session/fork` settle
+                // before the next frame is read, so EOF's teardown always
+                // sees the session they install.
+                if matches!(
+                    &incoming,
+                    Incoming::Request { method, .. }
+                    if method == "session/new" || method == "session/load" || method == "session/fork"
+                ) {
                     let options_tx = tx.clone();
                     handle_incoming(incoming, &link, &state, &options, options_tx).await;
                 } else {
@@ -551,10 +568,19 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
             } => {
                 let link = Arc::clone(&link);
                 let state = Arc::clone(&state);
+                let socket_path = options.socket_path.clone();
                 let options_tx = tx.clone();
                 handlers.spawn(async move {
-                    handle_session_prompt(id, params, admission_id, &link, &state, options_tx)
-                        .await;
+                    handle_session_prompt(
+                        id,
+                        params,
+                        admission_id,
+                        &link,
+                        &state,
+                        &socket_path,
+                        options_tx,
+                    )
+                    .await;
                 });
             }
             // A refused prompt or close answers from the prefix; the
@@ -629,6 +655,15 @@ async fn handle_session_event_frame(
     let mut refresh: Option<(Arc<HostedConfig>, Arc<UpdateProducer>, String)> = None;
     {
         let mut guard = state.lock().await;
+        // A graceful shutdown is terminal at the connection level in TS,
+        // but an ACP connection that owns daemon recovery rides it out:
+        // mark the session as needing recovery so the next prompt
+        // re-attaches on the replacement daemon (PRIME-55).
+        if event.get("type").and_then(Value::as_str) == Some("session_closed")
+            && event.get("reason").and_then(Value::as_str) == Some("shutdown")
+        {
+            guard.shutdown_recovery_pending = true;
+        }
         let Some(current) = guard.session.as_mut() else {
             return;
         };
@@ -1391,12 +1426,17 @@ async fn handle_incoming(
         "session/new" => {
             handle_session_new(id, params, link, state, tx).await;
         }
-        "session/load" => {
-            super::sessions::handle_session_load(id, params, link, state, options, tx).await;
-        }
         "session/list" => {
             super::sessions::handle_session_list(id, params, link, state, tx).await;
         }
+        "session/load" => {
+            super::sessions::handle_session_load(id, params, link, state, options, tx).await;
+        }
+        "session/fork" => {
+            let binding = state.lock().await.binding.clone();
+            handle_session_fork(id, params, link, state, options, &binding, tx).await;
+        }
+
         "session/set_config_option" => {
             handle_set_config_option(id, params, link, state, tx).await;
         }
@@ -1454,7 +1494,34 @@ fn validate_initialize(id: &Value, params: &Value) -> std::result::Result<(), Va
     }
 }
 
-/// Admit one session over the bound daemon session.
+/// Publish the builtin slash commands as an `available_commands_update`
+/// so bb can populate autocomplete. Called after `session/new`, `load`,
+/// and `fork` commit their response.
+async fn publish_available_commands(producer: &Arc<UpdateProducer>) {
+    let commands: Vec<super::types::AvailableCommand> =
+        pa_types::slash_commands::SlashCommandRegistry::builtin()
+            .all()
+            .iter()
+            .map(|cmd| super::types::AvailableCommand {
+                name: cmd.name.to_string(),
+                description: cmd.description.to_string(),
+                input: cmd
+                    .argument_hint
+                    .map(|hint| super::types::AvailableCommandInput {
+                        hint: Some(hint.to_string()),
+                    }),
+            })
+            .collect();
+    let update = super::types::AcpSessionUpdate::AvailableCommands {
+        available_commands: commands,
+    };
+    let _ = producer
+        .publish(&update, 0, PrimeAgentEventPhase::Event, None)
+        .await;
+}
+
+/// Admit one session over the startup daemon session and admit its MCP
+/// servers through the wire command.
 async fn handle_session_new(
     id: Value,
     params: Value,
@@ -1534,11 +1601,12 @@ pub(crate) async fn admit_session(
             return;
         }
     };
-
-    let acp_session_id = binding.session_id.clone();
-    let producer = UpdateProducer::new(acp_session_id.clone(), tx.clone());
-    // Neither picker fetch may fail the admission: discovery failures
-    // catch to an empty list, a state fetch failure degrades to no
+    if let Err(details) = super::mcp::acp_mcp_tool_names(&resolved) {
+        state.lock().await.session_new_in_flight = false;
+        let _ = tx.send(super::internal_error(&id, &details));
+        return;
+    }
+    let acp_session_id = uuid::Uuid::new_v4().to_string();
     // options.
     let fetch_target = admission_target_session_id(state, &binding, attached.is_some()).await;
     let (state_value, models) = (
@@ -1547,6 +1615,7 @@ pub(crate) async fn admit_session(
             .await
             .unwrap_or_default(),
     );
+    let producer = UpdateProducer::new(acp_session_id.clone(), tx.clone());
     let context_window = context_window_from_state(state_value.as_ref(), &models);
     let published = picker_options_from_state(state_value.as_ref(), &models);
     let config = Arc::new(HostedConfig {
@@ -1573,6 +1642,7 @@ pub(crate) async fn admit_session(
         mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
+        mirror_rebind_attempted: false,
     };
     // The ACP MCP servers ride the wire command, not a local manager.
     let replace_skipped = resolved.is_empty() && state.lock().await.mcp_server_names.is_empty();
@@ -1628,16 +1698,7 @@ pub(crate) async fn admit_session(
             });
         }
     }
-    // The replay is held first, so live updates queue behind it.
-    for update in super::sessions::history_updates(
-        history.as_deref().unwrap_or_default(),
-        &mut hosted.mapping,
-    ) {
-        let _ = hosted
-            .producer
-            .publish(&update, 0, PrimeAgentEventPhase::Event, None)
-            .await;
-    }
+
     // Install the hosted session before the admission response leaves
     // (an immediate `session/set_config_option` must resolve against
     // it). For `session/new` the producer gate opens only after the
@@ -2008,9 +2069,10 @@ async fn handle_session_prompt(
     admission_id: String,
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
+    socket_path: &Path,
     tx: producer::FrameSink,
 ) {
-    let reply = prompt_turn(id, params, &admission_id, link, state).await;
+    let reply = prompt_turn(id, params, &admission_id, link, state, socket_path).await;
     release_turn_slot(state, &admission_id).await;
     let _ = tx.send(reply);
 }
@@ -2112,6 +2174,7 @@ async fn steer_running_turn(
             message: text.to_string(),
             require_busy: Some(true),
             input: pa_types::daemon::PromptInput {
+                resume_pending_user_message: None,
                 content: None,
                 images: None,
                 streaming_behavior: None,
@@ -2207,6 +2270,225 @@ fn prompt_block_error(id: &Value, error: &types::PromptBlockError) -> Value {
     invalid_params(id, &error.to_string())
 }
 
+/// Bounded wait for a daemon restart, then re-issue the prompt (PRIME-55).
+///
+/// On a transport error from `request_until_close`, publishes a waiting
+/// `autoRetry` meta, polls the daemon socket until it comes back (bounded
+/// 180 s), then re-issues the prompt once with `resumePendingUserMessage`
+/// so the transcript does not duplicate the dangling user turn. If the
+/// daemon does not return within the deadline, publishes an exhausted meta
+/// and returns the original error.
+async fn prompt_with_recovery(
+    link: &Arc<DaemonLink>,
+    socket_path: &Path,
+    hosted_daemon_session_id: &str,
+    admission_id: &str,
+    mut prompt: DaemonCommand,
+    producer: &Arc<UpdateProducer>,
+    turn_id: u64,
+    state: &Arc<Mutex<DaemonAcpState>>,
+) -> anyhow::Result<DaemonResponse> {
+    // First attempt: the original prompt on the existing link. A
+    // graceful shutdown may answer the request with a failure response
+    // instead of a transport error — treat shutdown-marked failures as
+    // retryable too (PRIME-55).
+    let recovery_error: Option<anyhow::Error> = match link.request_until_close(prompt.clone()).await
+    {
+        Ok(response) if response.success => return Ok(response),
+        Ok(response) => {
+            let error_msg = response.error.as_deref().unwrap_or("unknown error");
+            if !is_prompt_recovery_retryable_message(error_msg) {
+                return Ok(response);
+            }
+            Some(anyhow::anyhow!("{error_msg}"))
+        }
+        Err(error) => {
+            if !is_prompt_recovery_retryable(&error) {
+                return Err(error);
+            }
+            Some(error)
+        }
+    };
+    // A retryable failure — run the bounded recovery loop.
+    let error = recovery_error.expect("recovery error");
+    // Publish a waiting meta so the client sees the recovery hold.
+    let _ = producer
+        .publish(
+            &types::AcpSessionUpdate::SessionInfoUpdate {
+                meta: meta::prime_agent_meta(&PrimeAgentSessionMeta {
+                    auto_retry: Some(meta::PrimeAgentAutoRetryMeta {
+                        phase: "waiting".to_string(),
+                        attempt: Some(1),
+                        max_attempts: Some(1),
+                        delay_ms: Some(PROMPT_RECOVERY_PROBE_MS),
+                        reason: Some("restart".to_string()),
+                        error_message: Some(error.to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            },
+            turn_id,
+            PrimeAgentEventPhase::Event,
+            None,
+        )
+        .await;
+    // Bounded reconnect loop: poll the socket until a new daemon answers.
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(PROMPT_RECOVERY_MAX_WAIT_MS);
+    let mut recovered_link: Option<Arc<DaemonLink>> = None;
+    while std::time::Instant::now() < deadline {
+        // Check for cancellation while waiting.
+        if turn_cancelled(&*state.lock().await, admission_id) {
+            return Err(anyhow::anyhow!("prompt cancelled during recovery"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(PROMPT_RECOVERY_PROBE_MS)).await;
+        match DaemonLink::connect(socket_path, "prompt-recovery").await {
+            Ok(new_link) => {
+                // Re-attach the session on the new daemon.
+                match reattach_session(&new_link, hosted_daemon_session_id).await {
+                    Ok(()) => {
+                        recovered_link = Some(Arc::new(new_link));
+                        break;
+                    }
+                    Err(_) => continue,
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    let Some(new_link) = recovered_link else {
+        // Exhausted: publish the exhausted meta and return the error.
+        let _ = producer
+            .publish(
+                &types::AcpSessionUpdate::SessionInfoUpdate {
+                    meta: meta::prime_agent_meta(&PrimeAgentSessionMeta {
+                        auto_retry: Some(meta::PrimeAgentAutoRetryMeta {
+                            phase: "exhausted".to_string(),
+                            attempt: Some(1),
+                            max_attempts: Some(1),
+                            reason: Some("restart".to_string()),
+                            error_message: Some(error.to_string()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                turn_id,
+                PrimeAgentEventPhase::Event,
+                None,
+            )
+            .await;
+        return Err(error);
+    };
+    // Spawn an event forwarder for the new link so session events
+    // reach the producer during the re-issued turn.
+    let forward_state = Arc::clone(state);
+    let forward_link = Arc::clone(&new_link);
+    let forwarder = tokio::spawn(async move {
+        let mut frames = forward_link.frames.lock().await;
+        while let Some(frame) = frames.recv().await {
+            match frame {
+                ReadFrame::Frame(LinkFrame::Event(frame)) => {
+                    let event = frame.get("event").cloned().unwrap_or(Value::Null);
+                    let mut guard = forward_state.lock().await;
+                    let Some(current) = guard.session.as_mut() else {
+                        continue;
+                    };
+                    if let Some(stop) = wire_events::assistant_stop(&event) {
+                        current.assistant_stop_reason = stop.stop_reason;
+                    }
+                    let active_turn = current.producer.active_prompt_turn().await;
+                    for update in wire_events::wire_updates(&event, &mut current.mapping) {
+                        let _ = current
+                            .producer
+                            .publish(&update, active_turn, PrimeAgentEventPhase::Event, None)
+                            .await;
+                    }
+                }
+                ReadFrame::Response(response) => {
+                    let id = response.id.clone().unwrap_or_default();
+                    if let Some(tx) = forward_link.pending.lock().unwrap().remove(&id) {
+                        let _ = tx.send(response);
+                    }
+                }
+                ReadFrame::Frame(LinkFrame::HeartbeatsChanged) => {}
+                ReadFrame::Frame(LinkFrame::SessionBinding(_)) => {}
+            }
+        }
+    });
+    // Re-issue the prompt with resumePendingUserMessage on the new link.
+    set_prompt_resume_flag(&mut prompt);
+    let result = new_link.request_until_close(prompt).await;
+    // The forwarder's frames are drained: let it finish naturally
+    // (the new link's reader ends when the response closes).
+    forwarder.abort();
+    result
+}
+
+/// Whether an error from the daemon link is a transport failure that
+/// recovery can retry (PRIME-55).
+fn is_prompt_recovery_retryable(error: &anyhow::Error) -> bool {
+    is_prompt_recovery_retryable_message(&error.to_string())
+}
+
+/// Whether an error message is a transport failure that recovery can
+/// retry (PRIME-55). Covers both transport errors (socket close) and
+/// pre-dispatch rejections from a shutting-down supervisor.
+fn is_prompt_recovery_retryable_message(message: &str) -> bool {
+    message.contains("the daemon connection is closed")
+        || message.contains("the daemon connection closed mid-request")
+        || message.contains("shutting down; retry the command")
+        || message.contains("supervisor_generation_stale")
+        || message.contains("is not connected")
+        || message.contains("not running")
+        || message.contains("session is closed")
+        || message.contains("session_closed")
+}
+
+/// Set `resumePendingUserMessage: true` on a prompt-family command so the
+/// resumed transcript does not duplicate the dangling user turn (PRIME-55).
+fn set_prompt_resume_flag(command: &mut DaemonCommand) {
+    match command {
+        DaemonCommand::Prompt { input, .. }
+        | DaemonCommand::PromptAndWait { input, .. }
+        | DaemonCommand::Steer { input, .. }
+        | DaemonCommand::FollowUp { input, .. } => {
+            input.resume_pending_user_message = Some(true);
+        }
+        _ => {}
+    }
+}
+
+/// Re-attach the ACP session on a replacement daemon (PRIME-55). The
+/// replacement inherits the session file, so a bare `attach` recovers
+/// the session by its active session id.
+async fn reattach_session(link: &DaemonLink, active_session_id: &str) -> anyhow::Result<()> {
+    let response = link
+        .request(DaemonCommand::Attach {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            client_id: None,
+            capabilities: None,
+            resume_cursor: None,
+            telemetry_disabled: None,
+            recovery_config: None,
+            env: None,
+            launch_env: None,
+            rest: Map::default(),
+        })
+        .await?;
+    if !response.success {
+        anyhow::bail!(
+            "re-attach failed: {}",
+            response
+                .error
+                .unwrap_or_else(|| "unknown error".to_string())
+        );
+    }
+    Ok(())
+}
+
 /// Run one admitted prompt turn and return its reply frame.
 async fn prompt_turn(
     id: Value,
@@ -2214,6 +2496,7 @@ async fn prompt_turn(
     admission_id: &str,
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
+    socket_path: &Path,
 ) -> Value {
     let params = types::PromptParams::parse(&params);
     let admitted = match types::AdmittedPrompt::parse(&params.prompt) {
@@ -2239,13 +2522,28 @@ async fn prompt_turn(
         return cancelled_response(&id);
     };
     let turn_id = producer.begin_prompt().await;
+    // Refresh per turn: the model (and therefore the context window) can
+    // change between turns, and completed responses report usage against it.
+    // A failed state read keeps the previously seeded window (TS behavior).
+    if let Some(turn_state) = fetch_connection_state(link, &hosted_daemon_session_id).await {
+        if let Some(window) = turn_state
+            .get("model")
+            .and_then(|model| model.get("contextWindow"))
+            .and_then(Value::as_u64)
+            .filter(|&window| window > 0)
+        {
+            if let Some(hosted) = state.lock().await.session.as_mut() {
+                hosted.mapping.set_context_window(window);
+            }
+        }
+    }
     // TS `abort.signal.aborted` before `promptAndWait`.
     let cancelled = turn_cancelled(&*state.lock().await, admission_id);
     if cancelled {
         producer.finish_prompt(turn_id).await;
         return cancelled_response(&id);
     }
-    let prompt = DaemonCommand::PromptAndWait {
+    let mut prompt = DaemonCommand::PromptAndWait {
         id: None,
         active_session_id: hosted_daemon_session_id.clone(),
         message: admitted.text,
@@ -2282,10 +2580,34 @@ async fn prompt_turn(
             prefix_messages: None,
             admission_id: Some(admission_id.to_string()),
             rlm_notice_nonce: None,
+            resume_pending_user_message: None,
         },
         rest: Map::default(),
     };
-    let response = match link.request_until_close(prompt).await {
+    // Check whether a graceful shutdown already closed the session: if
+    // so, re-arm the prompt with resumePendingUserMessage and skip the
+    // first attempt on the dead link (PRIME-55).
+    let shutdown_pending = state.lock().await.shutdown_recovery_pending;
+    if shutdown_pending {
+        set_prompt_resume_flag(&mut prompt);
+    }
+    // Prompt recovery (PRIME-55): a daemon restart mid-turn drops the
+    // transport. Hold the ACP prompt open, wait (bounded 180s) for the
+    // daemon to come back, then re-issue the prompt once with
+    // `resumePendingUserMessage` so the resumed transcript does not
+    // duplicate the dangling user turn. Exhaustion keeps the error path.
+    let response = match prompt_with_recovery(
+        link,
+        socket_path,
+        &hosted_daemon_session_id,
+        admission_id,
+        prompt,
+        &producer,
+        turn_id,
+        state,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             publish_error_boundary(&producer, turn_id).await;
@@ -2849,6 +3171,390 @@ async fn handle_session_close(
 /// with `cancelOwned`), the MCP servers go and the producer fences. A
 /// client-owned session ends with the connection; a resident one stays
 /// and is detached when the link drops.
+async fn handle_session_fork(
+    id: Value,
+    params: Value,
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    options: &DaemonAcpOptions,
+    binding: &DaemonBinding,
+    tx: producer::FrameSink,
+) {
+    // Same single-slot reservation as session/new.
+    {
+        let mut guard = state.lock().await;
+        if guard.session.is_some()
+            || guard.session_new_in_flight
+            || guard.session_close_done.is_some()
+        {
+            let _ = tx.send(super::internal_error(
+                &id,
+                "prime-agent ACP mode hosts one session per connection; start another prime-agent process for a second session",
+            ));
+            return;
+        }
+        guard.session_new_in_flight = true;
+    }
+    let params = types::ForkSessionParams::parse(&params);
+    if !state.lock().await.mcp_server_names.is_empty() {
+        if let Err(error) = clear_connection_servers(
+            link,
+            &binding.active_session_id,
+            &binding.mcp_owner_id,
+            state,
+        )
+        .await
+        {
+            state.lock().await.session_new_in_flight = false;
+            let _ = tx.send(super::internal_error(&id, &error.to_string()));
+            return;
+        }
+    }
+    let resolved =
+        match super::mcp::resolve_acp_mcp_servers(&params.mcp_servers, &options.actual_cwd) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                state.lock().await.session_new_in_flight = false;
+                let _ = tx.send(jsonrpc::error_response(
+                    &id,
+                    jsonrpc::INVALID_PARAMS,
+                    "Invalid params",
+                    Some(&json!({ "reason": reason })),
+                ));
+                return;
+            }
+        };
+    if let Err(details) = super::mcp::acp_mcp_tool_names(&resolved) {
+        state.lock().await.session_new_in_flight = false;
+        let _ = tx.send(super::internal_error(&id, &details));
+        return;
+    }
+    // Fetch the process connection state for session_dir and cwd.
+    let process_state = fetch_connection_state(link, &binding.active_session_id).await;
+    let session_dir = process_state
+        .as_ref()
+        .and_then(|s| s.get("sessionDir"))
+        .and_then(Value::as_str);
+    let process_cwd = process_state
+        .as_ref()
+        .and_then(|s| s.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| options.actual_cwd.display().to_string());
+    let Some(session_dir) = session_dir else {
+        state.lock().await.session_new_in_flight = false;
+        let _ = tx.send(jsonrpc::error_response(
+            &id,
+            jsonrpc::INVALID_PARAMS,
+            "Invalid params",
+            Some(&json!({ "reason": "Could not resolve the ACP session directory for fork" })),
+        ));
+        return;
+    };
+    let session_dir = PathBuf::from(session_dir);
+    // Resolve the source session through the cross-process registry.
+    let Some(source) = super::session_registry::resolve_session(&session_dir, &params.session_id)
+    else {
+        state.lock().await.session_new_in_flight = false;
+        let _ = tx.send(super::internal_error(
+            &id,
+            &format!("Unknown ACP session: {}", params.session_id),
+        ));
+        return;
+    };
+    // Cwd validation with opt-out (PRIME-25): a trusted client may allow
+    // a foreign cwd via `_meta[ns].allowForeignCwd = true`. session/load
+    // keeps the strict same-cwd guard.
+    if !params.allow_foreign_cwd {
+        if let Some(requested_cwd) = params.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+            if !super::same_cwd(Path::new(requested_cwd), Path::new(&source.entry.cwd)) {
+                state.lock().await.session_new_in_flight = false;
+                let _ = tx.send(jsonrpc::error_response(
+                    &id,
+                    jsonrpc::INVALID_PARAMS,
+                    "Invalid params",
+                    Some(&json!({ "reason": format!("ACP session {} belongs to another working directory", params.session_id) })),
+                ));
+                return;
+            }
+        }
+    }
+    // Clone the source session into a branched file.
+    let branched_file = if let Some(source_file) = source.session_file.as_ref() {
+        // Fork from the source file: creates a branched copy with the
+        // source as parent, writes it to disk.
+        match pa_core::session::manager::SessionManager::fork_from(
+            source_file,
+            Path::new(&process_cwd),
+            &session_dir,
+        ) {
+            Ok(manager) => match manager.get_session_file() {
+                Some(file) => file.to_path_buf(),
+                None => {
+                    state.lock().await.session_new_in_flight = false;
+                    let _ = tx.send(super::internal_error(
+                        &id,
+                        "Failed to create forked session file",
+                    ));
+                    return;
+                }
+            },
+            Err(error) => {
+                state.lock().await.session_new_in_flight = false;
+                let _ = tx.send(super::internal_error(&id, &error));
+                return;
+            }
+        }
+    } else {
+        // The source session never persisted (no messages yet): fork is a
+        // fresh session in the same directory, parented at the source's
+        // session file (if any).
+        let parent = source.entry.session_file.as_deref();
+        let mut manager = pa_core::session::manager::SessionManager::persisted(
+            Path::new(&process_cwd),
+            &session_dir,
+        );
+        manager.new_session(&pa_core::session::manager::NewSessionOptions {
+            id: None,
+            parent_session: parent.map(str::to_string),
+            rlm_depth: None,
+        });
+        match manager.flush_now() {
+            Ok(()) => {}
+            Err(error) => {
+                state.lock().await.session_new_in_flight = false;
+                let _ = tx.send(super::internal_error(&id, &error.to_string()));
+                return;
+            }
+        }
+        match manager.get_session_file() {
+            Some(file) => file.to_path_buf(),
+            None => {
+                state.lock().await.session_new_in_flight = false;
+                let _ = tx.send(super::internal_error(
+                    &id,
+                    "Failed to create forked session file",
+                ));
+                return;
+            }
+        }
+    };
+    // Switch this process onto the branched session file.
+    let switch = link
+        .request(DaemonCommand::SwitchSession {
+            id: None,
+            active_session_id: binding.active_session_id.clone(),
+            session_path: branched_file.to_string_lossy().to_string(),
+            cwd_override: None,
+            rest: Map::default(),
+        })
+        .await;
+    match switch {
+        Ok(response) if !response.success => {
+            state.lock().await.session_new_in_flight = false;
+            let _ = tx.send(super::internal_error(
+                &id,
+                &response
+                    .error
+                    .unwrap_or_else(|| "session switch failed".to_string()),
+            ));
+            return;
+        }
+        Err(error) => {
+            state.lock().await.session_new_in_flight = false;
+            let _ = tx.send(super::internal_error(&id, &error.to_string()));
+            return;
+        }
+        _ => {}
+    }
+    // Admit the forked ACP session with a fresh id.
+    let acp_session_id = uuid::Uuid::new_v4().to_string();
+    let producer = UpdateProducer::new(acp_session_id.clone(), tx.clone());
+    let (state_value, models) = (
+        fetch_connection_state(link, &binding.active_session_id).await,
+        fetch_available_models(link, &binding.active_session_id)
+            .await
+            .unwrap_or_default(),
+    );
+    let context_window = context_window_from_state(state_value.as_ref(), &models);
+    let published = picker_options_from_state(state_value.as_ref(), &models);
+    let config = Arc::new(HostedConfig {
+        queue: tokio::sync::Mutex::new(()),
+        published: tokio::sync::Mutex::new(published),
+        models: tokio::sync::Mutex::new(models),
+        context_window: std::sync::atomic::AtomicU64::new(context_window),
+    });
+    let mut mapping = WireMappingState::default();
+    mapping.set_context_window(context_window);
+    let mut hosted = HostedSession {
+        acp_session_id: acp_session_id.clone(),
+        daemon_active_session_id: binding.active_session_id.clone(),
+        producer,
+        config,
+        cancelling: false,
+        stop_failure: None,
+        input_pause_key: None,
+        input_pause_id: None,
+        cancel_task: None,
+        turn: None,
+        assistant_stop_reason: None,
+        turn_usage: None,
+        mapping,
+        observed_children: std::collections::HashSet::new(),
+        steering: Arc::default(),
+        mirror_rebind_attempted: false,
+    };
+    // MCP server replacement (same as session/new).
+    let replace_skipped = resolved.is_empty() && state.lock().await.mcp_server_names.is_empty();
+    if !replace_skipped {
+        if !resolved.is_empty() {
+            state.lock().await.mcp_server_names = resolved
+                .iter()
+                .map(pa_core::mcp::AcpMcpServerConfig::name)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Err(error) = replace_connection_servers(
+            link,
+            &binding.active_session_id,
+            &binding.mcp_owner_id,
+            &resolved,
+        )
+        .await
+        {
+            let _ = clear_connection_servers(
+                link,
+                &binding.active_session_id,
+                &binding.mcp_owner_id,
+                state,
+            )
+            .await;
+            state.lock().await.session_new_in_flight = false;
+            let _ = tx.send(super::internal_error(&id, &error.to_string()));
+            return;
+        }
+        if resolved.is_empty() {
+            state.lock().await.mcp_server_names.clear();
+        }
+    }
+    let result = json!({
+        "sessionId": acp_session_id,
+        "configOptions": *hosted.config.published.lock().await,
+    });
+    let producer = Arc::clone(&hosted.producer);
+    let inherited_pause = {
+        let mut guard = state.lock().await;
+        guard.session_new_in_flight = false;
+        if let Some(pause_id) = guard.closed_input_pause_id.clone() {
+            hosted.input_pause_id = Some(pause_id);
+            hosted.input_pause_key = guard.closed_input_pause_key.clone();
+        }
+        guard.session = Some(hosted);
+        guard
+            .closed_input_pause_id
+            .clone()
+            .zip(guard.closed_input_pause_key.clone())
+    };
+    // Publish the initial child snapshot.
+    let children = match fetch_rlm_children(link, &binding.active_session_id).await {
+        Ok(children) => children,
+        Err(error) => {
+            let _ = clear_connection_servers(
+                link,
+                &binding.active_session_id,
+                &binding.mcp_owner_id,
+                state,
+            )
+            .await;
+            let mut guard = state.lock().await;
+            guard.session = None;
+            guard.session_new_in_flight = false;
+            drop(guard);
+            let _ = tx.send(super::internal_error(&id, &error.to_string()));
+            return;
+        }
+    };
+    {
+        let mut guard = state.lock().await;
+        if let Some(current) = guard.session.as_mut() {
+            for child in children {
+                let child_id = child.get("id").and_then(Value::as_str).unwrap_or_default();
+                if !current.observed_children.insert(child_id.to_string()) {
+                    continue;
+                }
+                let event = json!({ "type": "rlm_child_update", "child": child });
+                for update in wire_events::wire_updates(&event, &mut current.mapping) {
+                    let _ = current
+                        .producer
+                        .publish(&update, 0, PrimeAgentEventPhase::Event, None)
+                        .await;
+                }
+            }
+        }
+    }
+    // Register the forked session in the registry so fork-of-fork works.
+    let forked_state = fetch_connection_state(link, &binding.active_session_id).await;
+    if let Some(fs) = forked_state.as_ref() {
+        let session_dir = fs.get("sessionDir").and_then(Value::as_str);
+        let runtime_id = fs
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let session_file = fs
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let reg_cwd = fs.get("cwd").and_then(Value::as_str).map(str::to_string);
+        if let (Some(session_dir), Some(reg_cwd)) = (session_dir, reg_cwd) {
+            super::session_registry::register_session(
+                Path::new(session_dir),
+                &acp_session_id,
+                runtime_id,
+                session_file,
+                &reg_cwd,
+            );
+        }
+    }
+    let _ = tx.send(jsonrpc::response(&id, &result));
+    if let Some((pause_id, lease_key)) = inherited_pause {
+        match release_session_input_pause(link, &binding.active_session_id, &pause_id).await {
+            Ok(()) => {
+                let mut guard = state.lock().await;
+                if guard.closed_input_pause_id.as_deref() == Some(&pause_id) {
+                    guard.closed_input_pause_id = None;
+                    guard.closed_input_pause_key = None;
+                }
+                if let Some(hosted) = guard
+                    .session
+                    .as_mut()
+                    .filter(|hosted| hosted.input_pause_id.as_deref() == Some(&pause_id))
+                {
+                    hosted.input_pause_id = None;
+                    if hosted.input_pause_key.as_deref() == Some(&lease_key) {
+                        hosted.input_pause_key = None;
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(hosted) = state
+                    .lock()
+                    .await
+                    .session
+                    .as_mut()
+                    .filter(|hosted| hosted.input_pause_id.as_deref() == Some(&pause_id))
+                {
+                    hosted.stop_failure = Some(error.to_string());
+                }
+            }
+        }
+    }
+    publish_available_commands(&producer).await;
+    producer.commit_session_new_response().await;
+}
+
+/// Answer a failed admission and free the slot. A load that attached
+/// another daemon session detaches it, so the connection keeps its binding.
+
 async fn teardown(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
@@ -2917,6 +3623,7 @@ mod tests {
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
             steering: Arc::default(),
+            mirror_rebind_attempted: false,
         }
     }
 
@@ -3061,6 +3768,1121 @@ mod tests {
         let (replacements, installed) = worker.await.unwrap();
         assert_eq!(replacements, vec![vec!["example"], vec![], vec![]]);
         assert!(installed.is_empty());
+    }
+
+    // PRIMER-3: a repeated session/new with a cwd whose session is already
+    // registered (with a live session file) must reuse it, not mint a new one.
+    #[tokio::test]
+    async fn session_new_reuses_the_registered_session_for_the_same_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let session_file = sessions_dir.join("runtime-1.jsonl");
+        let cwd = dir.path().to_string_lossy().to_string();
+        std::fs::write(
+            &session_file,
+            format!(
+                r#"{{"type":"session","id":"runtime-1","timestamp":"2026-10-17T00:00:00.000Z","cwd":"{cwd}"}}"#,
+            ),
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-orig",
+            Some("runtime-1".to_string()),
+            Some(session_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let state_payload = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-1",
+            "sessionFile": session_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let worker = tokio::spawn(async move {
+            let mut switches = 0usize;
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => {
+                        ("get_connection_state", Some(state_payload.clone()))
+                    }
+                    DaemonCommand::SwitchSession { .. } => {
+                        switches += 1;
+                        ("switch_session", None)
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => {
+                        ("get_available_models", Some(json!({ "models": [] })))
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => {
+                        ("get_rlm_children", Some(json!({ "children": [] })))
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success: true,
+                        data,
+                        error: None,
+                        error_info: None,
+                    })
+                    .unwrap();
+            }
+            switches
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        handle_session_new(json!(1), json!({ "cwd": cwd }), &link, &state, tx).await;
+        let response = responses.recv().await.unwrap();
+        assert_eq!(
+            response
+                .get("result")
+                .and_then(|result| result.get("sessionId"))
+                .and_then(Value::as_str),
+            Some("acp-orig"),
+            "the registered session for this cwd is reused, not a fresh id"
+        );
+        drop(link);
+        assert_eq!(
+            worker.await.unwrap(),
+            1,
+            "the admission switched onto the registered session file"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_new_for_an_unknown_cwd_mints_a_fresh_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let worker_cwd = cwd.clone();
+
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let worker = tokio::spawn(async move {
+            let mut saw_switch = false;
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => {
+                        ("get_connection_state", Some(json!({ "cwd": worker_cwd })))
+                    }
+                    DaemonCommand::SwitchSession { .. } => {
+                        saw_switch = true;
+                        ("switch_session", None)
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => {
+                        ("get_available_models", Some(json!({ "models": [] })))
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => {
+                        ("get_rlm_children", Some(json!({ "children": [] })))
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success: true,
+                        data,
+                        error: None,
+                        error_info: None,
+                    })
+                    .unwrap();
+            }
+            saw_switch
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        handle_session_new(json!(1), json!({ "cwd": cwd }), &link, &state, tx).await;
+        let response = responses.recv().await.unwrap();
+        let session_id = response
+            .get("result")
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        uuid::Uuid::parse_str(&session_id)
+            .unwrap_or_else(|error| panic!("a no-match cwd mints a fresh UUID id: {error}"));
+        drop(link);
+        assert!(!worker.await.unwrap(), "no switch for an unknown cwd");
+    }
+
+    // PRIMER-3 review finding 3: a foreign live holder's "Session is already
+    // active" refusal must NOT adopt the matched session — session/new
+    // degrades to a fresh id instead of binding the wrong file.
+    #[tokio::test]
+    async fn session_new_switch_refusal_falls_back_to_a_fresh_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let session_file = sessions_dir.join("runtime-1.jsonl");
+        let cwd = dir.path().to_string_lossy().to_string();
+        std::fs::write(
+            &session_file,
+            format!(
+                r#"{{"type":"session","id":"runtime-1","timestamp":"2026-10-17T00:00:00.000Z","cwd":"{cwd}"}}"#,
+            ),
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-orig",
+            Some("runtime-1".to_string()),
+            Some(session_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let worker_cwd = cwd.clone();
+        let worker = tokio::spawn(async move {
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => {
+                        let reply = pending.lock().unwrap().remove(&id).unwrap();
+                        reply
+                            .send(DaemonResponse {
+                                id: Some(id),
+                                command: "get_connection_state".to_string(),
+                                success: true,
+                                data: Some(json!({
+                                    "sessionDir": sessions_dir.to_string_lossy(),
+                                    "sessionId": "runtime-boot",
+                                    "sessionFile": sessions_dir.join("runtime-boot.jsonl").to_string_lossy(),
+                                    "cwd": worker_cwd,
+                                })),
+                                error: None,
+                                error_info: None,
+                            })
+                            .unwrap();
+                    }
+                    DaemonCommand::SwitchSession { .. } => {
+                        let reply = pending.lock().unwrap().remove(&id).unwrap();
+                        reply
+                            .send(DaemonResponse {
+                                id: Some(id),
+                                command: "switch_session".to_string(),
+                                success: false,
+                                data: None,
+                                error: Some(
+                                    "Session is already active in pid 12345: <path>".to_string(),
+                                ),
+                                error_info: None,
+                            })
+                            .unwrap();
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => {
+                        let reply = pending.lock().unwrap().remove(&id).unwrap();
+                        reply
+                            .send(DaemonResponse {
+                                id: Some(id),
+                                command: "get_available_models".to_string(),
+                                success: true,
+                                data: Some(json!({ "models": [] })),
+                                error: None,
+                                error_info: None,
+                            })
+                            .unwrap();
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => {
+                        let reply = pending.lock().unwrap().remove(&id).unwrap();
+                        reply
+                            .send(DaemonResponse {
+                                id: Some(id),
+                                command: "get_rlm_children".to_string(),
+                                success: true,
+                                data: Some(json!({ "children": [] })),
+                                error: None,
+                                error_info: None,
+                            })
+                            .unwrap();
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        handle_session_new(json!(1), json!({ "cwd": cwd }), &link, &state, tx).await;
+        let response = responses.recv().await.unwrap();
+        let session_id = response
+            .get("result")
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            session_id, "acp-orig",
+            "a foreign live holder's refusal must not adopt the registered session"
+        );
+        uuid::Uuid::parse_str(&session_id)
+            .unwrap_or_else(|error| panic!("the fallback id is a fresh UUID: {error}"));
+        drop(link);
+        worker.await.unwrap();
+    }
+
+    // PRIMER-3 review finding 2: several registry entries can share one cwd;
+    // the adoption must be deterministic — the newest created_at wins.
+    #[tokio::test]
+    async fn session_new_adopted_the_newest_entry_for_a_shared_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let header = |id: &str| {
+            format!(
+                r#"{{"type":"session","id":"{id}","timestamp":"2026-10-17T00:00:00.000Z","cwd":"{cwd}"}}"#,
+            )
+        };
+        let old_file = sessions_dir.join("runtime-old.jsonl");
+        std::fs::write(&old_file, header("runtime-old")).unwrap();
+        let new_file = sessions_dir.join("runtime-new.jsonl");
+        std::fs::write(&new_file, header("runtime-new")).unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-old",
+            Some("runtime-old".to_string()),
+            Some(old_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-new",
+            Some("runtime-new".to_string()),
+            Some(new_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        // Deterministic recency: backdate the older entry via the registry
+        // file (two immediate registrations can land in the same
+        // millisecond, and the newest-first pick must not depend on clock
+        // spacing).
+        let mut registry: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions_dir.join("acp-session-registry.json")).unwrap(),
+        )
+        .unwrap();
+        registry["acp-old"]["createdAt"] = json!(1);
+        std::fs::write(
+            sessions_dir.join("acp-session-registry.json"),
+            serde_json::to_string(&registry).unwrap(),
+        )
+        .unwrap();
+
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let state_payload = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-new",
+            "sessionFile": new_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let worker = tokio::spawn(async move {
+            let mut switched_to = String::new();
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => {
+                        ("get_connection_state", Some(state_payload.clone()))
+                    }
+                    DaemonCommand::SwitchSession { session_path, .. } => {
+                        switched_to = session_path;
+                        ("switch_session", None)
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => {
+                        ("get_available_models", Some(json!({ "models": [] })))
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => {
+                        ("get_rlm_children", Some(json!({ "children": [] })))
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success: true,
+                        data,
+                        error: None,
+                        error_info: None,
+                    })
+                    .unwrap();
+            }
+            switched_to
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        handle_session_new(json!(1), json!({ "cwd": cwd }), &link, &state, tx).await;
+        let response = responses.recv().await.unwrap();
+        assert_eq!(
+            response
+                .get("result")
+                .and_then(|result| result.get("sessionId"))
+                .and_then(Value::as_str),
+            Some("acp-new"),
+            "the newest same-cwd entry wins the adoption"
+        );
+        drop(link);
+        assert_eq!(
+            worker.await.unwrap(),
+            new_file.to_string_lossy().to_string(),
+            "the switch targeted the newest entry's session file"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_load_fails_when_a_foreign_live_worker_holds_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let history_file = sessions_dir.join("runtime-history.jsonl");
+        std::fs::write(
+            &history_file,
+            r#"{"type":"session","version":3,"id":"runtime-history","timestamp":"2026-10-19T00:00:00.000Z","cwd":"PLACEHOLDER"}"#,
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-1",
+            Some("runtime-history".to_string()),
+            Some(history_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        // The worker's current file is the fresh boot session, not the
+        // loaded target: the holder that answered "already active" is a
+        // foreign live worker, so the switch must fail the load.
+        let state_payload = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-boot",
+            "sessionFile": sessions_dir.join("runtime-boot.jsonl").to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let worker = tokio::spawn(async move {
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data, success, error) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => (
+                        "get_connection_state",
+                        Some(state_payload.clone()),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::SwitchSession { session_path, .. } => (
+                        "switch_session",
+                        None,
+                        false,
+                        Some(format!(
+                            "Session is already active in the-old-worker: {session_path}"
+                        )),
+                    ),
+                    DaemonCommand::TriggerOrphanSweep { .. } => {
+                        ("trigger_orphan_sweep", None, true, None)
+                    }
+                    DaemonCommand::PassivateFileHolder { .. } => {
+                        // The targeted passivation finds no unattended
+                        // holder here, so it answers success with no stop.
+                        ("passivate_file_holder", None, true, None)
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success,
+                        data,
+                        error,
+                        error_info: None,
+                    })
+                    .unwrap();
+            }
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let cwd_value = cwd.clone();
+        let history_path = history_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let header = std::fs::read_to_string(&history_path).unwrap();
+            std::fs::write(&history_path, header.replace("PLACEHOLDER", &cwd_value)).unwrap();
+        })
+        .await
+        .unwrap();
+        crate::acp::sessions::handle_session_load(
+            json!(1),
+            json!({ "sessionId": "acp-1", "cwd": cwd }),
+            &link,
+            &state,
+            &options,
+            tx,
+        )
+        .await;
+        let response = responses.recv().await.unwrap();
+        assert!(
+            response.get("error").is_some(),
+            "a foreign live holder must fail the load instead of silently admitting a fresh session: {response}"
+        );
+        // The blocked load must not overwrite the registry entry with the
+        // fresh boot session.
+        let registry: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions_dir.join("acp-session-registry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            registry["acp-1"]["runtimeSessionId"],
+            json!("runtime-history"),
+            "the failed load must keep the real session mapping"
+        );
+        drop(link);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_load_still_admits_when_this_worker_already_hosts_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let history_file = sessions_dir.join("runtime-history.jsonl");
+        std::fs::write(
+            &history_file,
+            r#"{"type":"session","version":3,"id":"runtime-history","timestamp":"2026-10-19T00:00:00.000Z","cwd":"PLACEHOLDER"}"#,
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-1",
+            Some("runtime-history".to_string()),
+            Some(history_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        // The same worker already hosts the target file: the switch is a
+        // genuine no-op and the load must still succeed.
+        let state_payload = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-history",
+            "sessionFile": history_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let worker_state = state_payload.clone();
+        let worker = tokio::spawn(async move {
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data, success, error) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => (
+                        "get_connection_state",
+                        Some(worker_state.clone()),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::SwitchSession { .. } => (
+                        "switch_session",
+                        None,
+                        false,
+                        Some("Session is already active in daemon-1: /x".to_string()),
+                    ),
+                    DaemonCommand::GetAvailableModels { .. } => (
+                        "get_available_models",
+                        Some(json!({ "models": [] })),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::GetRlmChildren { .. } => (
+                        "get_rlm_children",
+                        Some(json!({ "children": [] })),
+                        true,
+                        None,
+                    ),
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success,
+                        data,
+                        error,
+                        error_info: None,
+                    })
+                    .unwrap();
+            }
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let cwd_value = cwd.clone();
+        let history_path = history_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let header = std::fs::read_to_string(&history_path).unwrap();
+            std::fs::write(&history_path, header.replace("PLACEHOLDER", &cwd_value)).unwrap();
+        })
+        .await
+        .unwrap();
+        crate::acp::sessions::handle_session_load(
+            json!(1),
+            json!({ "sessionId": "acp-1", "cwd": cwd }),
+            &link,
+            &state,
+            &options,
+            tx,
+        )
+        .await;
+        let response = responses.recv().await.unwrap();
+        assert_eq!(
+            response
+                .get("result")
+                .and_then(|result| result.get("sessionId"))
+                .and_then(Value::as_str),
+            Some("acp-1"),
+            "the self-hosted no-op must still admit the session: {response}"
+        );
+        drop(link);
+        worker.await.unwrap();
+    }
+
+    /// Regression: a foreign live holder blocks the first SwitchSession,
+    /// but the 500ms retry (after the orphan sweep passivates the holder)
+    /// succeeds and restores the session's history instead of falling back
+    /// to a fresh session. Before the fix, the load failed immediately on a
+    /// foreign holder and bb silently created a fresh session — losing all
+    /// in-agent history.
+    #[tokio::test]
+    async fn session_load_retries_after_orphan_sweep_releases_foreign_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let history_file = sessions_dir.join("runtime-history.jsonl");
+        std::fs::write(
+            &history_file,
+            r#"{"type":"session","version":3,"id":"runtime-history","timestamp":"2026-10-22T00:00:00.000Z","cwd":"PLACEHOLDER"}"#,
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-1",
+            Some("runtime-history".to_string()),
+            Some(history_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        // The first GetConnectionState reports a foreign holder (the
+        // worker hosts a different file); the first SwitchSession fails
+        // with "Session is already active"; the retry succeeds (the
+        // orphan sweep passivated the foreign holder and released the
+        // lease).
+        let foreign_state = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-boot",
+            "sessionFile": sessions_dir.join("runtime-boot.jsonl").to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let self_state = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-history",
+            "sessionFile": history_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let switch_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let sc = Arc::clone(&switch_count);
+        let fs = foreign_state.clone();
+        let ss = self_state.clone();
+        let worker = tokio::spawn(async move {
+            let state_count = std::sync::atomic::AtomicU32::new(0);
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data, success, error) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => {
+                        let n = state_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let payload = if n < 2 { fs.clone() } else { ss.clone() };
+                        ("get_connection_state", Some(payload), true, None)
+                    }
+                    DaemonCommand::SwitchSession { session_path, .. } => {
+                        let n = sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                "switch_session",
+                                None,
+                                false,
+                                Some(format!(
+                                    "Session is already active in the-old-worker: {session_path}"
+                                )),
+                            )
+                        } else {
+                            ("switch_session", None, true, None)
+                        }
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => (
+                        "get_available_models",
+                        Some(json!({ "models": [] })),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::GetRlmChildren { .. } => (
+                        "get_rlm_children",
+                        Some(json!({ "children": [] })),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::TriggerOrphanSweep { .. } => {
+                        ("trigger_orphan_sweep", None, true, None)
+                    }
+                    DaemonCommand::PassivateFileHolder { .. } => {
+                        // The targeted passivation finds no unattended
+                        // holder here, so it answers success with no stop.
+                        ("passivate_file_holder", None, true, None)
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success,
+                        data,
+                        error,
+                        error_info: None,
+                    })
+                    .unwrap();
+            }
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let cwd_value = cwd.clone();
+        let history_path = history_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let header = std::fs::read_to_string(&history_path).unwrap();
+            std::fs::write(&history_path, header.replace("PLACEHOLDER", &cwd_value)).unwrap();
+        })
+        .await
+        .unwrap();
+        crate::acp::sessions::handle_session_load(
+            json!(1),
+            json!({ "sessionId": "acp-1", "cwd": cwd }),
+            &link,
+            &state,
+            &options,
+            tx,
+        )
+        .await;
+        let response = responses.recv().await.unwrap();
+        // The retry succeeded: the load admits the session, not an error.
+        let session_id = response
+            .get("result")
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            session_id,
+            Some("acp-1"),
+            "the retried load must admit the session: {response}"
+        );
+        // The load retried the switch exactly twice (first failure + retry).
+        assert_eq!(
+            switch_count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the load must have retried the switch after the first failure"
+        );
+        // The registry mapping is preserved (not overwritten by a fresh id).
+        let registry: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions_dir.join("acp-session-registry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            registry["acp-1"]["runtimeSessionId"],
+            json!("runtime-history"),
+            "the successful load must keep the real session mapping"
+        );
+        drop(link);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_load_reattaches_when_holder_is_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let history_file = sessions_dir.join("runtime-history.jsonl");
+        std::fs::write(
+            &history_file,
+            r#"{"type":"session","version":3,"id":"runtime-history","timestamp":"2026-10-22T00:00:00.000Z","cwd":"PLACEHOLDER"}"#,
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-1",
+            Some("runtime-history".to_string()),
+            Some(history_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        // The boot session state (self-hosted).
+        let self_state = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-history",
+            "sessionFile": history_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        // The holder's session state (the live worker that keeps the lease).
+        let holder_state = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "orphan-1",
+            "sessionFile": history_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+        });
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let hs = holder_state.clone();
+        let ss = self_state.clone();
+        let hf = history_file.clone();
+        let worker = tokio::spawn(async move {
+            let state_count = std::sync::atomic::AtomicU32::new(0);
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data, success, error, error_info) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => {
+                        let n = state_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let payload = if n == 0 { ss.clone() } else { hs.clone() };
+                        ("get_connection_state", Some(payload), true, None, None)
+                    }
+                    DaemonCommand::SwitchSession { session_path, .. } => {
+                        // The first (and only) switch fails: a live holder
+                        // keeps the lease. The typed error_info carries the
+                        // holder's active_session_id so the ACP layer
+                        // reattaches instead of killing the holder.
+                        (
+                            "switch_session",
+                            None,
+                            false,
+                            Some("Session is already active in orphan-1".to_string()),
+                            Some(DaemonErrorInfo::SessionAlreadyActive {
+                                session_path,
+                                active_session_id: Some("orphan-1".to_string()),
+                            }),
+                        )
+                    }
+                    DaemonCommand::Reattach {
+                        target_active_session_id,
+                        ..
+                    } => {
+                        assert_eq!(
+                            target_active_session_id, "orphan-1",
+                            "the reattach must target the live holder's session id"
+                        );
+                        ("reattach", None, true, None, None)
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => (
+                        "get_rlm_children",
+                        Some(json!({"children": []})),
+                        true,
+                        None,
+                        None,
+                    ),
+                    DaemonCommand::ReplaceAcpMcpServers { .. } => {
+                        ("replace_acp_mcp_servers", None, true, None, None)
+                    }
+                    DaemonCommand::TriggerOrphanSweep { .. } => {
+                        panic!("the reattach path must not trigger an orphan sweep");
+                    }
+                    DaemonCommand::PassivateFileHolder { .. } => {
+                        panic!("the reattach path must not passivate the holder");
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => {
+                        ("get_available_models", Some(json!([])), true, None, None)
+                    }
+                    other => {
+                        panic!("unexpected command: {other:?}");
+                    }
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success,
+                        data,
+                        error,
+                        error_info,
+                    })
+                    .unwrap();
+            }
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        let binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: "daemon-1".to_string(),
+                rest: Map::default(),
+            },
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let cwd_value = cwd.clone();
+        let history_path = hf.clone();
+        tokio::task::spawn_blocking(move || {
+            let header = std::fs::read_to_string(&history_path).unwrap();
+            std::fs::write(&history_path, header.replace("PLACEHOLDER", &cwd_value)).unwrap();
+        })
+        .await
+        .unwrap();
+        crate::acp::sessions::handle_session_load(
+            json!(1),
+            json!({ "sessionId": "acp-1", "cwd": cwd }),
+            &link,
+            &state,
+            &options,
+            tx,
+        )
+        .await;
+        let response = responses.recv().await.unwrap();
+        let session_id = response
+            .get("result")
+            .and_then(|r| r.get("sessionId"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            session_id,
+            Some("acp-1"),
+            "the reattached load must admit the session: {response}"
+        );
+        drop(link);
+        worker.await.unwrap();
     }
 
     #[tokio::test]
@@ -3312,6 +5134,7 @@ mod tests {
                     "prompt-admission:1",
                     &link,
                     &state,
+                    &PathBuf::new(),
                 )
                 .await
             }
@@ -3576,6 +5399,7 @@ mod tests {
                     "prompt-admission:1",
                     &link,
                     &state,
+                    &PathBuf::new(),
                 )
                 .await
             }
@@ -3730,6 +5554,7 @@ mod tests {
                     &admission_id,
                     &link,
                     &state,
+                    &PathBuf::new(),
                 )
                 .await
             }
@@ -4002,6 +5827,7 @@ mod tests {
                     &admission_id,
                     &link,
                     &state,
+                    &PathBuf::new(),
                 )
                 .await
             }
