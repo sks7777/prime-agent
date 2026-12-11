@@ -283,6 +283,7 @@ async def spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    temperature: float | None = None,
     cwd: str | None = None,
     kind: str | None = None,
 ) -> RLMSpawnHandle:
@@ -297,7 +298,7 @@ async def spawn(
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
     """
-    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+    return await _spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, cwd=cwd, kind=kind)
 
 
 async def _spawn(
@@ -306,6 +307,7 @@ async def _spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    temperature: float | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
@@ -322,6 +324,8 @@ async def _spawn(
         kwargs["model"] = model
     if thinking is not None:
         kwargs["thinking"] = thinking
+    if temperature is not None:
+        kwargs["temperature"] = temperature
     if cwd is not None:
         kwargs["cwd"] = cwd
     if factory is not None:
@@ -342,6 +346,7 @@ _SPAWN_MANY_KWARGS = frozenset(
         "name",
         "model",
         "thinking",
+        "temperature",
         "cwd",
         "kind",
     }
@@ -1161,10 +1166,11 @@ class _RLMNamespace:
         name: str,
         model: str | None = None,
         thinking: str | None = None,
+        temperature: float | None = None,
         cwd: str | None = None,
         kind: str | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+        return await spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, cwd=cwd, kind=kind)
 
     async def create_session(
         self,

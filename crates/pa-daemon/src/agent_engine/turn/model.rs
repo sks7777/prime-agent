@@ -639,7 +639,8 @@ impl AgentSessionEngine {
                     let persistence = persistence.clone();
                     let core = core.clone();
                     let primary_state = primary_state.clone();
-                    let turn_start_model = model.clone();                    let next = next.clone();
+                    let turn_start_model = model.clone();
+                    let next = next.clone();
                     async move {
                         // The stream's provider target and session model follow
                         // the switch under `reload_lock`, serialized with

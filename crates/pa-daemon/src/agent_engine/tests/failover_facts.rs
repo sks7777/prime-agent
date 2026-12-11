@@ -207,7 +207,8 @@ fn mid_turn_set_model_during_retry_wait_excludes_failed_route_and_keeps_selectio
             json!({
                 "api": "openai-completions",
                 "baseUrl": format!("http://{}/v1", listener.local_addr().unwrap()),
-                "apiKey": "sk-race-test",                "models": [{
+                "apiKey": "sk-race-test",
+                "models": [{
                     "id": "mock-1", "name": name, "api": "openai-completions",
                     "input": ["text"], "contextWindow": 128_000, "maxTokens": 4096
                 }]
