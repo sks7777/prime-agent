@@ -3722,6 +3722,7 @@ mod tests {
                         replacements.push(installed.clone());
                         ("replace_acp_mcp_servers", None, replacements.len() <= 2)
                     }
+                    DaemonCommand::ListSavedSessions { .. } => ("list_saved_sessions", None, false),
                     other => panic!("unexpected command: {other:?}"),
                 };
                 let reply = pending.lock().unwrap().remove(&id).unwrap();
@@ -3832,6 +3833,7 @@ mod tests {
                     DaemonCommand::GetRlmChildren { .. } => {
                         ("get_rlm_children", Some(json!({ "children": [] })))
                     }
+                    DaemonCommand::ListSavedSessions { .. } => ("list_saved_sessions", None),
                     other => panic!("unexpected command: {other:?}"),
                 };
                 let reply = pending.lock().unwrap().remove(&id).unwrap();
@@ -3923,6 +3925,7 @@ mod tests {
                     DaemonCommand::GetRlmChildren { .. } => {
                         ("get_rlm_children", Some(json!({ "children": [] })))
                     }
+                    DaemonCommand::ListSavedSessions { .. } => ("list_saved_sessions", None),
                     other => panic!("unexpected command: {other:?}"),
                 };
                 let reply = pending.lock().unwrap().remove(&id).unwrap();
@@ -4075,6 +4078,19 @@ mod tests {
                             })
                             .unwrap();
                     }
+                    DaemonCommand::ListSavedSessions { .. } => {
+                        let reply = pending.lock().unwrap().remove(&id).unwrap();
+                        reply
+                            .send(DaemonResponse {
+                                id: Some(id),
+                                command: "list_saved_sessions".to_string(),
+                                success: true,
+                                data: Some(json!([])),
+                                error: None,
+                                error_info: None,
+                            })
+                            .unwrap();
+                    }
                     other => panic!("unexpected command: {other:?}"),
                 }
             }
@@ -4200,6 +4216,7 @@ mod tests {
                     DaemonCommand::GetRlmChildren { .. } => {
                         ("get_rlm_children", Some(json!({ "children": [] })))
                     }
+                    DaemonCommand::ListSavedSessions { .. } => ("list_saved_sessions", None),
                     other => panic!("unexpected command: {other:?}"),
                 };
                 let reply = pending.lock().unwrap().remove(&id).unwrap();
@@ -4320,6 +4337,9 @@ mod tests {
                         // The targeted passivation finds no unattended
                         // holder here, so it answers success with no stop.
                         ("passivate_file_holder", None, true, None)
+                    }
+                    DaemonCommand::ListSavedSessions { .. } => {
+                        ("list_saved_sessions", None, true, None)
                     }
                     other => panic!("unexpected command: {other:?}"),
                 };
@@ -4462,6 +4482,9 @@ mod tests {
                         true,
                         None,
                     ),
+                    DaemonCommand::ListSavedSessions { .. } => {
+                        ("list_saved_sessions", None, true, None)
+                    }
                     other => panic!("unexpected command: {other:?}"),
                 };
                 let reply = pending.lock().unwrap().remove(&id).unwrap();
@@ -4630,6 +4653,9 @@ mod tests {
                         // The targeted passivation finds no unattended
                         // holder here, so it answers success with no stop.
                         ("passivate_file_holder", None, true, None)
+                    }
+                    DaemonCommand::ListSavedSessions { .. } => {
+                        ("list_saved_sessions", None, true, None)
                     }
                     other => panic!("unexpected command: {other:?}"),
                 };
