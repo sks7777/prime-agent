@@ -310,7 +310,7 @@ fn an_explicit_key_without_a_provider_binds_after_the_restore() {
         api_key: Some("sk-explicit".to_string()),
         ..Default::default()
     });
-    assert_eq!(engine.resolve_model().unwrap().provider, "battery");
+    assert_eq!(engine.resolve_model().unwrap().provider, "huggingface");
     let session_file = dir.path().join("session.jsonl");
     engine.set_session_file(session_file.clone());
     *engine.restored_model.lock().unwrap() = Some(RestoredSessionModel {

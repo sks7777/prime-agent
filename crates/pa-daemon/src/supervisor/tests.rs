@@ -1,12 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(crate) enum RosterFamilySeedOwner {
-    Create,
-    Adopt,
-    Registration,
-}
-
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 

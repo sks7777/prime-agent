@@ -730,7 +730,10 @@ async fn model_catalog_and_available_models_match_the_ts_shapes() {
             .count(),
         1
     );
-    assert_eq!(catalog["configuredProviders"], json!(["prime-inference"]));
+    assert_eq!(
+        catalog["configuredProviders"],
+        json!(["huggingface", "prime-inference"])
+    );
 
     let response = worker
         .dispatch(

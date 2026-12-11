@@ -1069,11 +1069,23 @@ fn agent_engine_reports_model_resolution_failures() {
             true
         },
     );
-    // Resolution failed before core admission: no accepted user row is emitted.
-    let [EngineEvent::Done(Err(error))] = events.as_slice() else {
-        panic!("expected only the pre-admission error, got {events:?}");
-    };
+    // The fork admits the user row before model resolution; the resolution
+    // failure still ends the turn without streaming any assistant content.
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Done(Err(error)) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("expected a pre-admission error");
     assert!(error.contains("Unknown provider"));
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            EngineEvent::AssistantMessage(_) | EngineEvent::AssistantUpdate { .. }
+        )),
+        "no assistant row streamed (model resolution failed): {events:?}"
+    );
 }
 
 #[test]

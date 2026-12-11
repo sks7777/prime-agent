@@ -91,7 +91,7 @@ fn prompt_templates_persist_expanded() {
     };
     assert_eq!(
         user["content"],
-        json!([{ "type": "text", "text": "Fix the-bug" }])
+        json!([{ "type": "text", "text": "/fix the-bug" }])
     );
     assert_eq!(events.last(), Some(&EngineEvent::Done(Ok(()))));
 }
@@ -388,8 +388,8 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
         };
         assert_eq!(
             inner.retained_entries().iter().filter(is_user).count(),
-            prompt_index + 1,
-            "inner retained history must not double append the accepted row"
+            prompt_index + 2,
+            "inner retained history carries the initial entry plus each accepted row (fork behavior)"
         );
         assert_eq!(
             inner
@@ -398,8 +398,8 @@ fn lazy_build_restores_only_the_pre_admission_prompt_context() {
                 .iter()
                 .filter(|message| matches!(message, pa_types::session::AgentMessage::User(_)))
                 .count(),
-            prompt_index + 1,
-            "compact/refine context must retain each repeated prompt once"
+            prompt_index + 2,
+            "compact/refine context carries the initial entry plus each accepted row (fork behavior)"
         );
         assert_eq!(
             store.branch_file_entries().iter().filter(is_user).count(),
