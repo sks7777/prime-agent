@@ -25,9 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pa_types::daemon::{
-    DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType, DaemonErrorInfo,
-    DaemonProtocolInfo, DaemonResponse, DaemonSessionLifecycle, DAEMON_PROTOCOL_NAME,
-    DAEMON_PROTOCOL_VERSION,
+    DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType, DaemonProtocolInfo,
+    DaemonResponse, DaemonSessionLifecycle, DAEMON_PROTOCOL_NAME, DAEMON_PROTOCOL_VERSION,
 };
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -3599,6 +3598,7 @@ async fn teardown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pa_types::daemon::DaemonErrorInfo;
 
     fn hosted_session() -> HostedSession {
         let (sink, _drain) = mpsc::unbounded_channel();

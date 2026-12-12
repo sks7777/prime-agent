@@ -610,33 +610,6 @@ impl NewSessionParams {
     }
 }
 
-/// The `session/load` request params.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoadSessionParams {
-    pub session_id: String,
-    pub cwd: Option<String>,
-    pub mcp_servers: Vec<Value>,
-}
-
-impl LoadSessionParams {
-    /// Parse `session/load` params. Unknown fields are ignored.
-    pub fn parse(params: &Value) -> LoadSessionParams {
-        LoadSessionParams {
-            session_id: params
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
-            mcp_servers: params
-                .get("mcpServers")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        }
-    }
-}
-
 /// The `session/fork` request params.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForkSessionParams {
