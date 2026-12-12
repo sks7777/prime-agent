@@ -66,6 +66,8 @@ if command -v sccache >/dev/null 2>&1; then
 else
   "${BUILD[@]}"
 fi
+# macOS убивает неподписанный бинарник SIGKILL; пересоздаём adhoc-подпись после сборки.
+codesign --force --sign - "$BIN" 2>/dev/null || true
 if [ "$PROFILE" != "fast-release" ]; then
   echo "ВНИМАНИЕ: bb-враппер ~/bin/prime-agent-rust-bb и ~/bin/prime-agent запускают target/fast-release/prime-agent."
 fi
