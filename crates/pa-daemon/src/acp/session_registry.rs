@@ -34,6 +34,10 @@ pub struct AcpSessionRegistryEntry {
     /// Session file path at registration time; `None` before the first persist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_file: Option<String>,
+    /// ACP connection that owns this session's MCP configuration. Missing in
+    /// registries written before the cross-process ownership handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_owner_id: Option<String>,
     pub cwd: String,
     pub created_at: u64,
 }
@@ -112,6 +116,7 @@ pub fn register_session(
         AcpSessionRegistryEntry {
             runtime_session_id,
             session_file,
+            mcp_owner_id: None,
             cwd: cwd.to_string(),
             created_at: now_millis(),
         },
@@ -147,6 +152,7 @@ pub fn register_session_if_absent(
         AcpSessionRegistryEntry {
             runtime_session_id,
             session_file,
+            mcp_owner_id: None,
             cwd: cwd.to_string(),
             created_at: now_millis(),
         },
@@ -202,6 +208,19 @@ pub struct ResolvedSession {
     pub acp_session_id: String,
     pub entry: AcpSessionRegistryEntry,
     pub session_file: Option<PathBuf>,
+}
+
+/// Record the MCP owner after a session is admitted. An empty owner denotes
+/// legacy adoption of an already-installed configuration and is not a handoff.
+pub fn record_mcp_owner(session_dir: &Path, acp_session_id: &str, mcp_owner_id: &str) {
+    if mcp_owner_id.is_empty() {
+        return;
+    }
+    let mut registry = read_registry(session_dir);
+    if let Some(entry) = registry.get_mut(acp_session_id) {
+        entry.mcp_owner_id = Some(mcp_owner_id.to_string());
+        write_registry(session_dir, &registry);
+    }
 }
 
 /// Resolve a registered ACP session id to its session file.

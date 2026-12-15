@@ -48,7 +48,7 @@ const PROMPT_RECOVERY_MAX_WAIT_MS: u64 = 180_000;
 const PROMPT_RECOVERY_PROBE_MS: u64 = 2_000;
 
 /// Response timeout for session-scoped commands.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One frame the link's reader classified, in wire order.
 enum ReadFrame {
@@ -343,6 +343,8 @@ pub(crate) struct DaemonBinding {
     /// The create's `client_owned` lifecycle (`--no-session`): the
     /// session ends with the connection.
     pub(crate) client_owned: bool,
+    /// Empty only for a legacy same-resident load that adopts the existing
+    /// MCP configuration without an ownership-fenced replacement.
     pub(crate) mcp_owner_id: String,
 }
 
@@ -398,6 +400,12 @@ pub(crate) struct DaemonAcpState {
     /// before `session` and `binding` switch over, so worker re-hosts during
     /// `fetch_history` and `admit_session` still rebind and re-attach it.
     pub(crate) pending_load_active_session_id: Option<String>,
+    /// Candidate's MCP owner, retained until admission completes so timeout
+    /// rollback can clear only that candidate's installed configuration.
+    pub(crate) pending_load_mcp_owner_id: Option<String>,
+    /// Distinct candidates canceled by a load deadline. Late binding frames
+    /// stay fenced until a retry admits that candidate successfully.
+    pub(crate) cancelled_load_active_session_ids: std::collections::HashSet<String>,
     /// In-flight re-host `attach` completion watches keyed by replacement
     /// `activeSessionId` so requests targeting that worker wait for
     /// subscription before sending commands like `PromptAndWait`.
@@ -750,6 +758,12 @@ async fn handle_session_binding_frame(
     }
     let attach_tx = {
         let mut guard = state.lock().await;
+        if guard
+            .cancelled_load_active_session_ids
+            .contains(active_session_id)
+        {
+            return false;
+        }
         let mut rebound = false;
         if guard.binding.active_session_id == previous_active_session_id {
             guard.binding.active_session_id = active_session_id.to_string();
@@ -1533,7 +1547,7 @@ async fn handle_session_new(
     }
     let params = types::NewSessionParams::parse(&params);
     let binding = state.lock().await.binding.clone();
-    admit_session(id, params, binding, None, link, state, tx).await;
+    admit_session(id, params, binding, None, None, link, state, tx).await;
 }
 
 /// Reserve the connection's one session slot for a `session/new` or
@@ -1562,11 +1576,15 @@ pub(crate) async fn reserve_session_slot(
 /// replayed before the response. When `binding` is not the bound daemon
 /// session (a load that attached another one), the connection rebinds to
 /// it only once the admission succeeded; a failed admission detaches it.
+#[allow(clippy::too_many_arguments)] // resumed_session_id is the 8th arg (fork fix for ACP session/load)
 pub(crate) async fn admit_session(
     id: Value,
     params: types::NewSessionParams,
     binding: DaemonBinding,
     history: Option<Vec<Value>>,
+    // The ACP session id a `session/load` resumed with; `None` for a new
+    // session, which keeps its fresh random id.
+    resumed_session_id: Option<&str>,
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
     tx: producer::FrameSink,
@@ -1605,7 +1623,14 @@ pub(crate) async fn admit_session(
         let _ = tx.send(super::internal_error(&id, &details));
         return;
     }
-    let acp_session_id = uuid::Uuid::new_v4().to_string();
+    // bb resumes with the ACP session id from the original `session/new` and
+    // drops every session update whose sessionId differs from it, so a load
+    // streams under the resumed id instead of a fresh one.
+    let acp_session_id = resumed_session_id
+        .filter(|_| history.is_some())
+        .filter(|session_id| !session_id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // options.
     let fetch_target = admission_target_session_id(state, &binding, attached.is_some()).await;
     let (state_value, models) = (
@@ -1643,8 +1668,11 @@ pub(crate) async fn admit_session(
         steering: Arc::default(),
         mirror_rebind_attempted: false,
     };
-    // The ACP MCP servers ride the wire command, not a local manager.
-    let replace_skipped = resolved.is_empty() && state.lock().await.mcp_server_names.is_empty();
+    // The ACP MCP servers ride the wire command, not a local manager. An
+    // empty owner is the legacy same-resident adoption path: leave the
+    // already-installed configuration untouched.
+    let replace_skipped = binding.mcp_owner_id.is_empty()
+        || (resolved.is_empty() && state.lock().await.mcp_server_names.is_empty());
     if !replace_skipped {
         // A failed response does not prove the worker rejected this list.
         // Keep the names until a clear is acknowledged, even if the
@@ -1829,6 +1857,10 @@ pub(crate) async fn admit_session(
                 .active_session_id
                 .clone_from(&current.daemon_active_session_id);
         }
+        guard
+            .cancelled_load_active_session_ids
+            .remove(&rebound.active_session_id);
+        guard.pending_load_mcp_owner_id = None;
         guard.binding = rebound;
     }
     {
@@ -1885,12 +1917,45 @@ pub(crate) async fn admit_session(
             }
         }
     }
+    // Register in the cross-process registry so a later session/fork or
+    // session/load (in the process bb spawns) can resolve this session.
+    // Absent-guard: a re-sent session/new must not overwrite a valid
+    // registry entry for this ACP id with a stale one (PRIMER-3).
+    if let Some(sv) = state_value.as_ref() {
+        let session_dir = sv.get("sessionDir").and_then(Value::as_str);
+        let runtime_id = sv
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let session_file = sv
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let reg_cwd = sv.get("cwd").and_then(Value::as_str).map(str::to_string);
+        if let (Some(session_dir), Some(reg_cwd)) = (session_dir, reg_cwd) {
+            let _ = super::session_registry::register_session_if_absent(
+                Path::new(session_dir),
+                &acp_session_id,
+                runtime_id,
+                session_file,
+                &reg_cwd,
+            );
+            super::session_registry::record_mcp_owner(
+                Path::new(session_dir),
+                &acp_session_id,
+                &binding.mcp_owner_id,
+            );
+        }
+    }
+    publish_available_commands(&producer).await;
     // ACP `session/load` answers only after the whole history streamed.
     if history.is_some() {
         producer.commit_session_new_response().await;
     }
     let _ = tx.send(jsonrpc::response(&id, &result));
-    producer.commit_session_new_response().await;
+    if history.is_none() {
+        producer.commit_session_new_response().await;
+    }
 }
 
 /// Answer a failed admission and free the slot. A load that attached
@@ -1970,7 +2035,7 @@ pub(crate) fn resolve_session_mcp_servers(
     Ok(resolved)
 }
 
-async fn replace_connection_servers(
+pub(super) async fn replace_connection_servers(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     owner_id: &str,
@@ -3108,8 +3173,16 @@ async fn handle_session_close(
                     let _ = config.queue.lock().await;
                     producer.close().await;
                     let semantic_meta = fetch_semantic_edges_meta(link, &daemon_session_id).await;
-                    let _ =
-                        clear_connection_servers(link, &daemon_session_id, &owner_id, state).await;
+                    if !owner_id.is_empty() {
+                        if let Err(error) =
+                            clear_connection_servers(link, &daemon_session_id, &owner_id, state)
+                                .await
+                        {
+                            eprintln!(
+                                "acp.session_close acp_session_id={acp_session_id} stage=mcp_clear_failed error={error:#}"
+                            );
+                        }
+                    }
                     let mut guard = state.lock().await;
                     guard.closed_input_pause_id = Some(lease.pause_id.clone());
                     guard.closed_input_pause_key = Some(lease.lease_key.clone());
@@ -3238,8 +3311,7 @@ async fn handle_session_fork(
         .as_ref()
         .and_then(|s| s.get("cwd"))
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| options.actual_cwd.display().to_string());
+        .map_or_else(|| options.actual_cwd.display().to_string(), str::to_string);
     let Some(session_dir) = session_dir else {
         state.lock().await.session_new_in_flight = false;
         let _ = tx.send(jsonrpc::error_response(
@@ -3631,6 +3703,19 @@ mod tests {
         DaemonAcpState {
             session,
             ..DaemonAcpState::default()
+        }
+    }
+
+    fn test_create_command() -> DaemonCommand {
+        serde_json::from_value(json!({ "type": "create", "config": {} })).unwrap()
+    }
+
+    async fn response_with_id(responses: &mut mpsc::UnboundedReceiver<Value>, id: u64) -> Value {
+        loop {
+            let frame = responses.recv().await.expect("the request answers");
+            if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                return frame;
+            }
         }
     }
 
@@ -4303,6 +4388,7 @@ mod tests {
             next_request_id: std::sync::atomic::AtomicU64::new(0),
             label: "acp",
         });
+        let worker_history_file = history_file.clone();
         let worker = tokio::spawn(async move {
             while let Some(line) = commands.recv().await {
                 let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
@@ -4314,14 +4400,23 @@ mod tests {
                         true,
                         None,
                     ),
-                    DaemonCommand::SwitchSession { session_path, .. } => (
-                        "switch_session",
-                        None,
-                        false,
-                        Some(format!(
-                            "Session is already active in the-old-worker: {session_path}"
-                        )),
-                    ),
+                    DaemonCommand::Create {
+                        session_path,
+                        lifecycle,
+                        ..
+                    } => {
+                        assert_eq!(lifecycle, Some(DaemonSessionLifecycle::Resident));
+                        assert_eq!(
+                            session_path,
+                            Some(worker_history_file.to_string_lossy().to_string())
+                        );
+                        (
+                            "create",
+                            None,
+                            false,
+                            Some("Session is already active in the-old-worker".to_string()),
+                        )
+                    }
                     DaemonCommand::TriggerOrphanSweep { .. } => {
                         ("trigger_orphan_sweep", None, true, None)
                     }
@@ -4343,7 +4438,12 @@ mod tests {
                         success,
                         data,
                         error,
-                        error_info: None,
+                        error_info: (command == "create").then(|| {
+                            DaemonErrorInfo::SessionAlreadyActive {
+                                active_session_id: Some("the-old-worker".to_string()),
+                                session_path: worker_history_file.to_string_lossy().to_string(),
+                            }
+                        }),
                     })
                     .unwrap();
             }
@@ -4360,11 +4460,7 @@ mod tests {
             socket_path: PathBuf::new(),
             actual_cwd: PathBuf::from(&cwd),
             product_version: "test".to_string(),
-            create: DaemonCommand::GetConnectionState {
-                id: None,
-                active_session_id: "daemon-1".to_string(),
-                rest: Map::default(),
-            },
+            create: test_create_command(),
         };
         let (tx, mut responses) = mpsc::unbounded_channel();
         let cwd_value = cwd.clone();
@@ -4384,7 +4480,7 @@ mod tests {
             tx,
         )
         .await;
-        let response = responses.recv().await.unwrap();
+        let response = response_with_id(&mut responses, 1).await;
         assert!(
             response.get("error").is_some(),
             "a foreign live holder must fail the load instead of silently admitting a fresh session: {response}"
@@ -4446,6 +4542,7 @@ mod tests {
             label: "acp",
         });
         let worker_state = state_payload.clone();
+        let worker_history_file = history_file.clone();
         let worker = tokio::spawn(async move {
             while let Some(line) = commands.recv().await {
                 let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
@@ -4457,12 +4554,23 @@ mod tests {
                         true,
                         None,
                     ),
-                    DaemonCommand::SwitchSession { .. } => (
-                        "switch_session",
-                        None,
-                        false,
-                        Some("Session is already active in daemon-1: /x".to_string()),
-                    ),
+                    DaemonCommand::Create {
+                        session_path,
+                        lifecycle,
+                        ..
+                    } => {
+                        assert_eq!(lifecycle, Some(DaemonSessionLifecycle::Resident));
+                        assert_eq!(
+                            session_path,
+                            Some(worker_history_file.to_string_lossy().to_string())
+                        );
+                        (
+                            "create",
+                            None,
+                            false,
+                            Some("Session is already active in daemon-1: /x".to_string()),
+                        )
+                    }
                     DaemonCommand::GetAvailableModels { .. } => (
                         "get_available_models",
                         Some(json!({ "models": [] })),
@@ -4498,7 +4606,12 @@ mod tests {
                         success,
                         data,
                         error,
-                        error_info: None,
+                        error_info: (command == "create").then(|| {
+                            DaemonErrorInfo::SessionAlreadyActive {
+                                active_session_id: Some("daemon-1".to_string()),
+                                session_path: worker_history_file.to_string_lossy().to_string(),
+                            }
+                        }),
                     })
                     .unwrap();
             }
@@ -4515,11 +4628,7 @@ mod tests {
             socket_path: PathBuf::new(),
             actual_cwd: PathBuf::from(&cwd),
             product_version: "test".to_string(),
-            create: DaemonCommand::GetConnectionState {
-                id: None,
-                active_session_id: "daemon-1".to_string(),
-                rest: Map::default(),
-            },
+            create: test_create_command(),
         };
         let (tx, mut responses) = mpsc::unbounded_channel();
         let cwd_value = cwd.clone();
@@ -4539,7 +4648,7 @@ mod tests {
             tx,
         )
         .await;
-        let response = responses.recv().await.unwrap();
+        let response = response_with_id(&mut responses, 1).await;
         assert!(
             response.get("result").is_some(),
             "the self-hosted no-op must still admit the session: {response}"
@@ -4548,13 +4657,194 @@ mod tests {
         worker.await.unwrap();
     }
 
-    /// Regression: a foreign live holder blocks the first SwitchSession,
-    /// but the 500ms retry (after the orphan sweep passivates the holder)
-    /// succeeds and restores the session's history instead of falling back
-    /// to a fresh session. Before the fix, the load failed immediately on a
-    /// foreign holder and bb silently created a fresh session — losing all
-    /// in-agent history.
+    /// Regression: bb resumes with the ACP session id from `session/new`, while
+    /// the daemon's saved-session catalog keys rows by the runtime session id.
+    /// The load must resolve the ACP id through the session registry instead
+    /// of answering "Unknown session", which makes bb fall back to a fresh
+    /// session and split the thread.
     #[tokio::test]
+    async fn session_load_resolves_the_acp_session_id_through_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let history_file = sessions_dir.join("runtime-history.jsonl");
+        std::fs::write(
+            &history_file,
+            r#"{"type":"session","version":3,"id":"runtime-history","timestamp":"2026-10-19T00:00:00.000Z","cwd":"PLACEHOLDER"}"#,
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-1",
+            Some("runtime-history".to_string()),
+            Some(history_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        let state_payload = json!({
+            "sessionDir": sessions_dir.to_string_lossy(),
+            "sessionId": "runtime-history",
+            "sessionFile": history_file.to_string_lossy(),
+            "cwd": cwd.clone(),
+            "activeSessionId": "daemon-1",
+        });
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let worker_state = state_payload.clone();
+        let worker_history_file = history_file.clone();
+        let worker = tokio::spawn(async move {
+            while let Some(line) = commands.recv().await {
+                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+                let id = envelope.id;
+                let (command, data, success, error) = match envelope.command {
+                    DaemonCommand::GetConnectionState { .. } => (
+                        "get_connection_state",
+                        Some(worker_state.clone()),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::Create {
+                        session_path,
+                        lifecycle,
+                        ..
+                    } => {
+                        assert_eq!(lifecycle, Some(DaemonSessionLifecycle::Resident));
+                        assert_eq!(
+                            session_path,
+                            Some(worker_history_file.to_string_lossy().to_string())
+                        );
+                        (
+                            "create",
+                            None,
+                            false,
+                            Some("Session is already active in daemon-1: /x".to_string()),
+                        )
+                    }
+                    DaemonCommand::GetAvailableModels { .. } => (
+                        "get_available_models",
+                        Some(json!({ "models": [] })),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::GetRlmChildren { .. } => (
+                        "get_rlm_children",
+                        Some(json!({ "children": [] })),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::ListSavedSessions { .. } => (
+                        "list_saved_sessions",
+                        Some(json!({ "sessions": [{
+                                "id": "runtime-history",
+                                "cwd": worker_state["cwd"].clone(),
+                                "path": worker_state["sessionFile"].clone(),
+                            }] })),
+                        true,
+                        None,
+                    ),
+                    DaemonCommand::GetMessages { .. } => {
+                        ("get_messages", Some(json!({ "messages": [] })), true, None)
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                let reply = pending.lock().unwrap().remove(&id).unwrap();
+                reply
+                    .send(DaemonResponse {
+                        id: Some(id),
+                        command: command.to_string(),
+                        success,
+                        data,
+                        error,
+                        error_info: (command == "create").then(|| {
+                            DaemonErrorInfo::SessionAlreadyActive {
+                                active_session_id: Some("daemon-1".to_string()),
+                                session_path: worker_history_file.to_string_lossy().to_string(),
+                            }
+                        }),
+                    })
+                    .unwrap();
+            }
+        });
+        let state = Arc::new(Mutex::new(state(None)));
+        state.lock().await.binding = DaemonBinding {
+            active_session_id: "daemon-1".to_string(),
+            session_id: String::new(),
+            cwd: PathBuf::new(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::from(&cwd),
+            product_version: "test".to_string(),
+            create: test_create_command(),
+        };
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let cwd_value = cwd.clone();
+        let history_path = history_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let header = std::fs::read_to_string(&history_path).unwrap();
+            std::fs::write(&history_path, header.replace("PLACEHOLDER", &cwd_value)).unwrap();
+        })
+        .await
+        .unwrap();
+        crate::acp::sessions::handle_session_load(
+            json!(1),
+            json!({ "sessionId": "acp-1", "cwd": cwd }),
+            &link,
+            &state,
+            &options,
+            tx,
+        )
+        .await;
+        let mut response: Option<Value> = None;
+        let mut update_session_ids = Vec::new();
+        while let Ok(frame) = responses.try_recv() {
+            if frame.get("method").is_some() {
+                if let Some(session_id) = frame.pointer("/params/sessionId").and_then(Value::as_str)
+                {
+                    update_session_ids.push(session_id.to_string());
+                }
+            } else if frame.get("id").is_some() && response.is_none() {
+                response = Some(frame);
+            }
+        }
+        let response = response.expect("the load answers its request");
+        let failure = response
+            .get("error")
+            .map(|error| format!("the load must not answer an error: {error}"));
+        // bb keeps the resumed ACP session id and drops every session update
+        // whose sessionId differs from it.
+        assert_eq!(
+            failure, None,
+            "the load must admit the session instead of answering Unknown session: {response}"
+        );
+        assert_eq!(
+            update_session_ids
+                .iter()
+                .filter(|session_id| *session_id == "acp-1")
+                .count(),
+            update_session_ids.len(),
+            "every session update must carry the resumed ACP session id: {update_session_ids:?}"
+        );
+        drop(link);
+        worker.await.unwrap();
+    }
+
+    /// A dead ACP process can leave an untyped stale lease. Orphan sweep plus
+    /// one Create retry recovers the same runtime session and its history.
+    #[tokio::test(start_paused = true)]
     async fn session_load_retries_after_orphan_sweep_releases_foreign_lease() {
         let dir = tempfile::tempdir().unwrap();
         let sessions_dir = dir.path().join("sessions");
@@ -4573,172 +4863,128 @@ mod tests {
             Some(history_file.to_string_lossy().to_string()),
             &cwd,
         );
-        // The first GetConnectionState reports a foreign holder (the
-        // worker hosts a different file); the first SwitchSession fails
-        // with "Session is already active"; the retry succeeds (the
-        // orphan sweep passivated the foreign holder and released the
-        // lease).
-        let foreign_state = json!({
-            "sessionDir": sessions_dir.to_string_lossy(),
-            "sessionId": "runtime-boot",
-            "sessionFile": sessions_dir.join("runtime-boot.jsonl").to_string_lossy(),
-            "cwd": cwd.clone(),
-            "activeSessionId": "the-old-worker",
-        });
-        let self_state = json!({
-            "sessionDir": sessions_dir.to_string_lossy(),
-            "sessionId": "runtime-history",
-            "sessionFile": history_file.to_string_lossy(),
-            "cwd": cwd.clone(),
-            "activeSessionId": "daemon-1",
-        });
-        let switch_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
-        let sc = Arc::clone(&switch_count);
-        let fs = foreign_state.clone();
-        let ss = self_state.clone();
-        let worker = tokio::spawn(async move {
-            let state_count = std::sync::atomic::AtomicU32::new(0);
-            while let Some(line) = commands.recv().await {
-                let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
-                let id = envelope.id;
-                let (command, data, success, error) = match envelope.command {
-                    DaemonCommand::GetConnectionState { .. } => {
-                        let n = state_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let payload = if n < 2 { fs.clone() } else { ss.clone() };
-                        ("get_connection_state", Some(payload), true, None)
-                    }
-                    DaemonCommand::SwitchSession { session_path, .. } => {
-                        let n = sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if n == 0 {
-                            (
-                                "switch_session",
-                                None,
-                                false,
-                                Some(format!(
-                                    "Session is already active in the-old-worker: {session_path}"
-                                )),
-                            )
-                        } else {
-                            ("switch_session", None, true, None)
-                        }
-                    }
-                    DaemonCommand::GetAvailableModels { .. } => (
-                        "get_available_models",
-                        Some(json!({ "models": [] })),
-                        true,
-                        None,
-                    ),
-                    DaemonCommand::GetRlmChildren { .. } => (
-                        "get_rlm_children",
-                        Some(json!({ "children": [] })),
-                        true,
-                        None,
-                    ),
-                    DaemonCommand::TriggerOrphanSweep { .. } => {
-                        ("trigger_orphan_sweep", None, true, None)
-                    }
-                    DaemonCommand::PassivateFileHolder { .. } => {
-                        // The targeted passivation finds no unattended
-                        // holder here, so it answers success with no stop.
-                        ("passivate_file_holder", None, true, None)
-                    }
-                    DaemonCommand::ListSavedSessions { .. } => (
-                        "list_saved_sessions",
-                        Some(json!({ "sessions": [{
-                                "id": "acp-1",
-                                "cwd": ss["cwd"].clone(),
-                                "path": ss["sessionFile"].clone(),
-                            }] })),
-                        true,
-                        None,
-                    ),
-                    DaemonCommand::Attach { .. } => ("attach", None, true, None),
-                    DaemonCommand::Detach { .. } => ("detach", None, true, None),
-                    DaemonCommand::GetMessages { .. } => {
-                        ("get_messages", Some(json!({ "messages": [] })), true, None)
-                    }
-                    other => panic!("unexpected command: {other:?}"),
-                };
-                let reply = pending.lock().unwrap().remove(&id).unwrap();
-                reply
-                    .send(DaemonResponse {
-                        id: Some(id),
-                        command: command.to_string(),
-                        success,
-                        data,
-                        error,
-                        error_info: None,
-                    })
-                    .unwrap();
-            }
-        });
-        let state = Arc::new(Mutex::new(state(None)));
-        state.lock().await.binding = DaemonBinding {
+        let mut fake = fake_link();
+        let mut initial_state = state(None);
+        initial_state.binding = DaemonBinding {
             active_session_id: "daemon-1".to_string(),
-            session_id: String::new(),
-            cwd: PathBuf::new(),
+            session_id: "runtime-history".to_string(),
+            cwd: dir.path().to_path_buf(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
         };
-        let options = DaemonAcpOptions {
-            socket_path: PathBuf::new(),
-            actual_cwd: PathBuf::from(&cwd),
-            product_version: "test".to_string(),
-            create: DaemonCommand::GetConnectionState {
-                id: None,
-                active_session_id: "daemon-1".to_string(),
-                rest: Map::default(),
-            },
-        };
+        let state = Arc::new(Mutex::new(initial_state));
         let (tx, mut responses) = mpsc::unbounded_channel();
-        let cwd_value = cwd.clone();
-        let history_path = history_file.clone();
-        tokio::task::spawn_blocking(move || {
-            let header = std::fs::read_to_string(&history_path).unwrap();
-            std::fs::write(&history_path, header.replace("PLACEHOLDER", &cwd_value)).unwrap();
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            let cwd = cwd.clone();
+            let options = DaemonAcpOptions {
+                socket_path: PathBuf::new(),
+                actual_cwd: dir.path().to_path_buf(),
+                product_version: "test".to_string(),
+                create: test_create_command(),
+            };
+            async move {
+                crate::acp::sessions::handle_session_load(
+                    json!(1),
+                    json!({ "sessionId": "acp-1", "cwd": cwd }),
+                    &link,
+                    &state,
+                    &options,
+                    tx,
+                )
+                .await;
+            }
+        });
+
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::ListSavedSessions { .. }));
+            Some(daemon_response(
+                "list_saved_sessions",
+                Some(json!({ "sessions": [{
+                    "id": "acp-1",
+                    "cwd": cwd,
+                    "path": history_file.to_string_lossy(),
+                }] })),
+            ))
         })
-        .await
-        .unwrap();
-        crate::acp::sessions::handle_session_load(
-            json!(1),
-            json!({ "sessionId": "acp-1", "cwd": cwd }),
-            &link,
-            &state,
-            &options,
-            tx,
-        )
         .await;
-        let response = responses.recv().await.unwrap();
-        // The retry succeeded: the load admits the session, not an error.
-        assert!(
-            response.get("result").is_some(),
-            "the retried load must admit the session: {response}"
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::Create { .. }));
+            Some(DaemonResponse {
+                id: None,
+                command: "create".to_string(),
+                success: false,
+                data: None,
+                error: Some("stale session lease".to_string()),
+                error_info: None,
+            })
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::TriggerOrphanSweep { .. }));
+            Some(daemon_response("trigger_orphan_sweep", None))
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::Create { .. }));
+            Some(daemon_response(
+                "create",
+                Some(json!({
+                    "activeSessionId": "daemon-1",
+                    "sessionId": "runtime-history",
+                    "sessionFile": history_file.to_string_lossy(),
+                    "cwd": cwd,
+                })),
+            ))
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::GetMessages { .. }));
+            Some(daemon_response(
+                "get_messages",
+                Some(json!({ "messages": [] })),
+            ))
+        })
+        .await;
+        for _ in 0..3 {
+            fake.expect(|command| match command {
+                DaemonCommand::GetConnectionState { .. } => Some(daemon_response(
+                    "get_connection_state",
+                    Some(json!({ "sessionId": "runtime-history" })),
+                )),
+                DaemonCommand::GetAvailableModels { .. } => Some(daemon_response(
+                    "get_available_models",
+                    Some(json!({ "models": [] })),
+                )),
+                DaemonCommand::GetRlmChildren { .. } => Some(daemon_response(
+                    "get_rlm_children",
+                    Some(json!({ "children": [] })),
+                )),
+                other => panic!("unexpected admission command: {other:?}"),
+            })
+            .await;
+        }
+
+        task.await.unwrap();
+        let response = response_with_id(&mut responses, 1).await;
+        assert!(response.get("result").is_some(), "{response}");
+        assert_eq!(
+            state.lock().await.session.as_ref().unwrap().acp_session_id,
+            "acp-1"
         );
-        // The registry mapping is preserved (not overwritten by a fresh id).
-        let registry: serde_json::Value = serde_json::from_str(
+        assert!(matches!(
+            fake.commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let registry: Value = serde_json::from_str(
             &std::fs::read_to_string(sessions_dir.join("acp-session-registry.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
             registry["acp-1"]["runtimeSessionId"],
-            json!("runtime-history"),
-            "the successful load must keep the real session mapping"
+            json!("runtime-history")
         );
-        drop(link);
-        worker.await.unwrap();
     }
 
     #[tokio::test]
@@ -4771,7 +5017,7 @@ mod tests {
         // The holder's session state (the live worker that keeps the lease).
         let holder_state = json!({
             "sessionDir": sessions_dir.to_string_lossy(),
-            "sessionId": "orphan-1",
+            "sessionId": "runtime-history",
             "sessionFile": history_file.to_string_lossy(),
             "cwd": cwd.clone(),
             "activeSessionId": "orphan-1",
@@ -4803,13 +5049,16 @@ mod tests {
                         let payload = if n == 0 { ss.clone() } else { hs.clone() };
                         ("get_connection_state", Some(payload), true, None, None)
                     }
-                    DaemonCommand::SwitchSession { session_path, .. } => {
-                        // The first (and only) switch fails: a live holder
-                        // keeps the lease. The typed error_info carries the
-                        // holder's active_session_id so the ACP layer
-                        // reattaches instead of killing the holder.
+                    DaemonCommand::Create {
+                        session_path,
+                        lifecycle,
+                        ..
+                    } => {
+                        assert_eq!(lifecycle, Some(DaemonSessionLifecycle::Resident));
+                        let session_path = session_path.unwrap();
+                        assert_eq!(session_path, history_file.to_string_lossy());
                         (
-                            "switch_session",
+                            "create",
                             None,
                             false,
                             Some("Session is already active in orphan-1".to_string()),
@@ -4827,7 +5076,19 @@ mod tests {
                             target_active_session_id, "orphan-1",
                             "the reattach must target the live holder's session id"
                         );
-                        ("reattach", None, true, None, None)
+                        ("reattach", Some(hs.clone()), true, None, None)
+                    }
+                    DaemonCommand::Attach {
+                        active_session_id, ..
+                    } => {
+                        assert_eq!(active_session_id, "orphan-1");
+                        ("attach", None, true, None, None)
+                    }
+                    DaemonCommand::Detach {
+                        active_session_id, ..
+                    } => {
+                        assert_eq!(active_session_id, Some("daemon-1".to_string()));
+                        ("detach", None, true, None, None)
                     }
                     DaemonCommand::GetRlmChildren { .. } => (
                         "get_rlm_children",
@@ -4895,11 +5156,7 @@ mod tests {
             socket_path: PathBuf::new(),
             actual_cwd: PathBuf::from(&cwd),
             product_version: "test".to_string(),
-            create: DaemonCommand::GetConnectionState {
-                id: None,
-                active_session_id: "daemon-1".to_string(),
-                rest: Map::default(),
-            },
+            create: test_create_command(),
         };
         let (tx, mut responses) = mpsc::unbounded_channel();
         let cwd_value = cwd.clone();
@@ -4919,11 +5176,20 @@ mod tests {
             tx,
         )
         .await;
-        let response = responses.recv().await.unwrap();
+        let response = response_with_id(&mut responses, 1).await;
         assert!(
             response.get("result").is_some(),
             "the reattached load must admit the session: {response}"
         );
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.binding.active_session_id, "orphan-1");
+            assert_eq!(guard.binding.session_id, "runtime-history");
+            assert_eq!(
+                guard.session.as_ref().unwrap().daemon_active_session_id,
+                "orphan-1"
+            );
+        }
         drop(link);
         worker.await.unwrap();
     }
@@ -5533,6 +5799,7 @@ mod tests {
     struct FakeLink {
         link: Arc<DaemonLink>,
         commands: mpsc::UnboundedReceiver<String>,
+        hung_replies: Vec<tokio::sync::oneshot::Sender<DaemonResponse>>,
         _frames_tx: mpsc::UnboundedSender<ReadFrame>,
     }
 
@@ -5552,6 +5819,7 @@ mod tests {
         FakeLink {
             link,
             commands,
+            hung_replies: Vec::new(),
             _frames_tx: frames_tx,
         }
     }
@@ -5561,11 +5829,19 @@ mod tests {
             &mut self,
             respond: impl Fn(DaemonCommand) -> Option<DaemonResponse>,
         ) -> DaemonCommand {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(2), self.commands.recv())
-                    .await
-                    .expect("a command arrives")
-                    .expect("the link stays open");
+            self.expect_within(respond, std::time::Duration::from_secs(2))
+                .await
+        }
+
+        async fn expect_within(
+            &mut self,
+            respond: impl Fn(DaemonCommand) -> Option<DaemonResponse>,
+            timeout: std::time::Duration,
+        ) -> DaemonCommand {
+            let line = tokio::time::timeout(timeout, self.commands.recv())
+                .await
+                .expect("a command arrives")
+                .expect("the link stays open");
             let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
             let id = envelope.id.clone();
             if let Some(response) = respond(envelope.command.clone()) {
@@ -5580,6 +5856,24 @@ mod tests {
             }
             envelope.command
         }
+
+        async fn hang(&mut self) -> DaemonCommand {
+            let line =
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.commands.recv())
+                    .await
+                    .expect("a command arrives")
+                    .expect("the link stays open");
+            let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
+            let reply = self
+                .link
+                .pending
+                .lock()
+                .unwrap()
+                .remove(&envelope.id)
+                .expect("the round trip is pending");
+            self.hung_replies.push(reply);
+            envelope.command
+        }
     }
 
     fn daemon_response(command: &str, data: Option<Value>) -> DaemonResponse {
@@ -5591,6 +5885,520 @@ mod tests {
             error: None,
             error_info: None,
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum LoadHangStage {
+        Attach,
+        Create,
+        Admission,
+    }
+
+    async fn assert_hanging_load_returns_deadline(hang_stage: LoadHangStage) {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("saved-session.jsonl");
+        std::fs::write(&session_path, r#"{"type":"session","id":"saved-1"}"#).unwrap();
+        let cwd = dir.path().display().to_string();
+        let catalog = json!({
+            "sessions": [{
+                "id": "saved-1",
+                "path": session_path.display().to_string(),
+                "cwd": cwd,
+                "rlmDepth": 0,
+                "messageCount": 1
+            }]
+        });
+        let mut fake = fake_link();
+        let mut initial_state = state(None);
+        initial_state.binding = DaemonBinding {
+            active_session_id: "daemon-bound".to_string(),
+            session_id: "bound-1".to_string(),
+            cwd: dir.path().to_path_buf(),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        };
+        let state = Arc::new(Mutex::new(initial_state));
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let mcp_servers = if matches!(hang_stage, LoadHangStage::Admission) {
+            json!([{ "name": "example", "command": "echo", "args": [], "env": [] }])
+        } else {
+            json!([])
+        };
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            let options = DaemonAcpOptions {
+                socket_path: PathBuf::new(),
+                actual_cwd: dir.path().to_path_buf(),
+                product_version: "test".to_string(),
+                create: serde_json::from_value(json!({ "type": "create", "config": {} })).unwrap(),
+            };
+            async move {
+                crate::acp::sessions::handle_session_load(
+                    json!(91),
+                    json!({ "sessionId": "saved-1", "cwd": cwd, "mcpServers": mcp_servers }),
+                    &link,
+                    &state,
+                    &options,
+                    tx,
+                )
+                .await;
+            }
+        });
+
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::ListSavedSessions { .. }));
+            Some(daemon_response(
+                "list_saved_sessions",
+                Some(catalog.clone()),
+            ))
+        })
+        .await;
+        match hang_stage {
+            LoadHangStage::Create => {
+                let command = fake.hang().await;
+                match command {
+                    DaemonCommand::Create {
+                        session_path: created_path,
+                        lifecycle,
+                        ..
+                    } => {
+                        assert_eq!(lifecycle, Some(DaemonSessionLifecycle::Resident));
+                        assert_eq!(created_path, Some(session_path.display().to_string()));
+                    }
+                    other => panic!("expected Create, got {other:?}"),
+                }
+            }
+            LoadHangStage::Attach | LoadHangStage::Admission => {
+                fake.expect(|command| {
+                    assert!(matches!(command, DaemonCommand::Create { .. }));
+                    Some(daemon_response(
+                        "create",
+                        Some(json!({
+                            "activeSessionId": "daemon-loaded",
+                            "sessionId": "saved-1",
+                            "cwd": dir.path().display().to_string()
+                        })),
+                    ))
+                })
+                .await;
+                if matches!(hang_stage, LoadHangStage::Attach) {
+                    let command = fake.hang().await;
+                    assert!(matches!(command, DaemonCommand::Attach { .. }));
+                } else {
+                    fake.expect(|command| {
+                        assert!(matches!(command, DaemonCommand::Attach { .. }));
+                        Some(daemon_response("attach", None))
+                    })
+                    .await;
+                    fake.expect(|command| {
+                        assert!(matches!(command, DaemonCommand::GetMessages { .. }));
+                        Some(daemon_response(
+                            "get_messages",
+                            Some(json!({ "messages": [] })),
+                        ))
+                    })
+                    .await;
+                    for _ in 0..2 {
+                        fake.expect(|command| match command {
+                            DaemonCommand::GetConnectionState { .. } => Some(daemon_response(
+                                "get_connection_state",
+                                Some(json!({ "sessionId": "saved-1" })),
+                            )),
+                            DaemonCommand::GetAvailableModels { .. } => Some(daemon_response(
+                                "get_available_models",
+                                Some(json!({ "models": [] })),
+                            )),
+                            other => panic!("unexpected admission command: {other:?}"),
+                        })
+                        .await;
+                    }
+                    fake.expect(|command| match command {
+                        DaemonCommand::ReplaceAcpMcpServers {
+                            active_session_id,
+                            owner_id,
+                            servers,
+                            ..
+                        } => {
+                            assert_eq!(active_session_id, "daemon-loaded");
+                            assert_eq!(owner_id, "owner-1");
+                            assert!(!servers.as_array().unwrap().is_empty());
+                            Some(daemon_response("replace_acp_mcp_servers", None))
+                        }
+                        other => panic!("expected candidate MCP install, got {other:?}"),
+                    })
+                    .await;
+                    let command = fake.hang().await;
+                    assert!(matches!(command, DaemonCommand::GetRlmChildren { .. }));
+                }
+            }
+        }
+
+        if matches!(hang_stage, LoadHangStage::Admission) {
+            fake.expect_within(
+                |command| match command {
+                    DaemonCommand::ReplaceAcpMcpServers {
+                        active_session_id,
+                        owner_id,
+                        servers,
+                        ..
+                    } => {
+                        assert_eq!(active_session_id, "daemon-loaded");
+                        assert_eq!(owner_id, "owner-1");
+                        assert!(servers.as_array().unwrap().is_empty());
+                        Some(daemon_response("replace_acp_mcp_servers", None))
+                    }
+                    other => panic!("expected candidate MCP clear, got {other:?}"),
+                },
+                2 * REQUEST_TIMEOUT,
+            )
+            .await;
+        }
+        if matches!(hang_stage, LoadHangStage::Attach | LoadHangStage::Admission) {
+            fake.expect_within(
+                |command| match command {
+                    DaemonCommand::Detach {
+                        active_session_id, ..
+                    } => {
+                        assert_eq!(active_session_id, Some("daemon-loaded".to_string()));
+                        Some(daemon_response("detach", None))
+                    }
+                    other => panic!("expected candidate detach, got {other:?}"),
+                },
+                2 * REQUEST_TIMEOUT,
+            )
+            .await;
+        }
+        task.await.unwrap();
+        let response = response_with_id(&mut responses, 91).await;
+        assert_eq!(response["id"], json!(91));
+        assert_eq!(
+            response["error"]["data"]["details"],
+            json!("prime-agent ACP session/load timed out after 30000 ms")
+        );
+        assert!(responses.try_recv().is_err(), "duplicate terminal response");
+        {
+            let guard = state.lock().await;
+            assert!(!guard.session_new_in_flight);
+            assert!(guard.session.is_none());
+            assert!(guard.pending_load_active_session_id.is_none());
+            assert_eq!(guard.binding.active_session_id, "daemon-bound");
+            assert_eq!(guard.binding.session_id, "bound-1");
+        }
+        if matches!(hang_stage, LoadHangStage::Attach | LoadHangStage::Admission) {
+            assert!(
+                !handle_session_binding_frame(&fake.link, &state, "daemon-bound", "daemon-loaded")
+                    .await,
+                "late binding for the canceled candidate must stay fenced"
+            );
+            assert_eq!(state.lock().await.binding.active_session_id, "daemon-bound");
+        }
+        let (retry_tx, _retry_responses) = mpsc::unbounded_channel();
+        assert!(reserve_session_slot(&json!(93), &state, &retry_tx).await);
+        state.lock().await.session_new_in_flight = false;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_load_hanging_attach_returns_overall_deadline_error() {
+        assert_hanging_load_returns_deadline(LoadHangStage::Attach).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_load_hanging_create_returns_overall_deadline_error() {
+        assert_hanging_load_returns_deadline(LoadHangStage::Create).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_load_hanging_admission_detaches_candidate_and_allows_retry() {
+        assert_hanging_load_returns_deadline(LoadHangStage::Admission).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResumeMcpOwnerCase {
+        Handoff,
+        Legacy,
+        Foreign,
+    }
+
+    async fn exercise_resume_mcp_ownership(case: ResumeMcpOwnerCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let history_file = sessions_dir.join("runtime-history.jsonl");
+        std::fs::write(
+            &history_file,
+            r#"{"type":"session","version":3,"id":"runtime-history","cwd":"PLACEHOLDER"}"#,
+        )
+        .unwrap();
+        crate::acp::session_registry::register_session(
+            &sessions_dir,
+            "acp-1",
+            Some("runtime-history".to_string()),
+            Some(history_file.to_string_lossy().to_string()),
+            &cwd,
+        );
+        let expected_owner = match case {
+            ResumeMcpOwnerCase::Handoff => "previous-acp-owner",
+            ResumeMcpOwnerCase::Foreign => "foreign-acp-owner",
+            ResumeMcpOwnerCase::Legacy => "",
+        };
+        if !expected_owner.is_empty() {
+            crate::acp::session_registry::record_mcp_owner(&sessions_dir, "acp-1", expected_owner);
+        }
+        let mut fake = fake_link();
+        let mut initial_state = state(None);
+        initial_state.binding = DaemonBinding {
+            active_session_id: "daemon-boot".to_string(),
+            session_id: "runtime-boot".to_string(),
+            cwd: dir.path().to_path_buf(),
+            client_owned: false,
+            mcp_owner_id: "foreign-acp-owner".to_string(),
+        };
+        let state = Arc::new(Mutex::new(initial_state));
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            let cwd = cwd.clone();
+            let options = DaemonAcpOptions {
+                socket_path: PathBuf::new(),
+                actual_cwd: dir.path().to_path_buf(),
+                product_version: "test".to_string(),
+                create: test_create_command(),
+            };
+            async move {
+                crate::acp::sessions::handle_session_load(
+                    json!(105),
+                    json!({
+                        "sessionId": "acp-1",
+                        "cwd": cwd,
+                        "mcpServers": [{ "name": "example", "command": "echo", "args": [], "env": [] }]
+                    }),
+                    &link,
+                    &state,
+                    &options,
+                    tx,
+                )
+                .await;
+            }
+        });
+
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::ListSavedSessions { .. }));
+            Some(daemon_response(
+                "list_saved_sessions",
+                Some(json!({ "sessions": [{
+                    "id": "runtime-history",
+                    "cwd": cwd,
+                    "path": history_file.to_string_lossy(),
+                }] })),
+            ))
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::GetConnectionState { .. }));
+            Some(daemon_response(
+                "get_connection_state",
+                Some(json!({
+                    "sessionDir": sessions_dir.to_string_lossy(),
+                    "sessionId": "runtime-boot",
+                    "sessionFile": sessions_dir.join("runtime-boot.jsonl").to_string_lossy(),
+                    "cwd": cwd,
+                    "activeSessionId": "daemon-boot",
+                })),
+            ))
+        })
+        .await;
+        fake.expect(|command| match command {
+            DaemonCommand::Create {
+                session_path,
+                lifecycle,
+                ..
+            } => {
+                assert_eq!(lifecycle, Some(DaemonSessionLifecycle::Resident));
+                Some(DaemonResponse {
+                    id: None,
+                    command: "create".to_string(),
+                    success: false,
+                    data: None,
+                    error: Some("Session is already active".to_string()),
+                    error_info: Some(DaemonErrorInfo::SessionAlreadyActive {
+                        session_path: session_path.unwrap(),
+                        active_session_id: Some("daemon-resident".to_string()),
+                    }),
+                })
+            }
+            other => panic!("expected Create, got {other:?}"),
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::Reattach { .. }));
+            Some(daemon_response(
+                "reattach",
+                Some(json!({
+                    "sessionId": "runtime-history",
+                    "sessionFile": history_file.to_string_lossy(),
+                    "cwd": cwd,
+                    "activeSessionId": "daemon-resident",
+                })),
+            ))
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::Attach { .. }));
+            Some(daemon_response("attach", None))
+        })
+        .await;
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::GetMessages { .. }));
+            Some(daemon_response(
+                "get_messages",
+                Some(json!({ "messages": [] })),
+            ))
+        })
+        .await;
+        for _ in 0..2 {
+            fake.expect(|command| match command {
+                DaemonCommand::GetConnectionState { .. } => Some(daemon_response(
+                    "get_connection_state",
+                    Some(json!({ "sessionId": "runtime-history" })),
+                )),
+                DaemonCommand::GetAvailableModels { .. } => Some(daemon_response(
+                    "get_available_models",
+                    Some(json!({ "models": [] })),
+                )),
+                other => panic!("unexpected admission command: {other:?}"),
+            })
+            .await;
+        }
+
+        if !matches!(case, ResumeMcpOwnerCase::Legacy) {
+            let replacements = if matches!(case, ResumeMcpOwnerCase::Foreign) {
+                2
+            } else {
+                1
+            };
+            for attempt in 0..replacements {
+                fake.expect(|command| match command {
+                    DaemonCommand::ReplaceAcpMcpServers {
+                        owner_id, servers, ..
+                    } => {
+                        assert_eq!(owner_id, expected_owner);
+                        if matches!(case, ResumeMcpOwnerCase::Foreign) {
+                            assert_eq!(servers.as_array().unwrap().is_empty(), attempt == 1);
+                            Some(DaemonResponse {
+                                id: None,
+                                command: "replace_acp_mcp_servers".to_string(),
+                                success: false,
+                                data: None,
+                                error: Some(
+                                    "ACP MCP configuration is owned by another client".to_string(),
+                                ),
+                                error_info: None,
+                            })
+                        } else {
+                            Some(daemon_response("replace_acp_mcp_servers", None))
+                        }
+                    }
+                    other => panic!("expected MCP replacement, got {other:?}"),
+                })
+                .await;
+            }
+        }
+        if matches!(case, ResumeMcpOwnerCase::Foreign) {
+            fake.expect(|command| {
+                assert!(matches!(command, DaemonCommand::Detach { .. }));
+                Some(daemon_response("detach", None))
+            })
+            .await;
+        } else {
+            fake.expect(|command| {
+                assert!(matches!(command, DaemonCommand::GetRlmChildren { .. }));
+                Some(daemon_response(
+                    "get_rlm_children",
+                    Some(json!({ "children": [] })),
+                ))
+            })
+            .await;
+            fake.expect(|command| {
+                assert!(matches!(command, DaemonCommand::Detach { .. }));
+                Some(daemon_response("detach", None))
+            })
+            .await;
+        }
+
+        task.await.unwrap();
+        let response = response_with_id(&mut responses, 105).await;
+        if matches!(case, ResumeMcpOwnerCase::Foreign) {
+            assert!(response.get("error").is_some(), "{response}");
+            assert!(state.lock().await.session.is_none());
+        } else {
+            assert!(response.get("result").is_some(), "{response}");
+            let guard = state.lock().await;
+            assert_eq!(guard.session.as_ref().unwrap().acp_session_id, "acp-1");
+            assert_eq!(guard.binding.mcp_owner_id, expected_owner);
+        }
+        let registry: Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions_dir.join("acp-session-registry.json")).unwrap(),
+        )
+        .unwrap();
+        if matches!(case, ResumeMcpOwnerCase::Legacy) {
+            assert!(registry["acp-1"].get("mcpOwnerId").is_none());
+        } else {
+            assert_eq!(registry["acp-1"]["mcpOwnerId"], json!(expected_owner));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_load_hands_off_recorded_mcp_owner_on_same_session_resume() {
+        exercise_resume_mcp_ownership(ResumeMcpOwnerCase::Handoff).await;
+    }
+
+    #[tokio::test]
+    async fn session_load_legacy_registry_adopts_existing_resident_mcp_configuration() {
+        exercise_resume_mcp_ownership(ResumeMcpOwnerCase::Legacy).await;
+    }
+
+    #[tokio::test]
+    async fn session_load_preserves_mcp_owner_fence_for_foreign_client() {
+        exercise_resume_mcp_ownership(ResumeMcpOwnerCase::Foreign).await;
+    }
+
+    #[tokio::test]
+    async fn session_load_after_session_new_rejects_same_connection() {
+        let mut fake = fake_link();
+        let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
+        let (tx, mut responses) = mpsc::unbounded_channel();
+        let options = DaemonAcpOptions {
+            socket_path: PathBuf::new(),
+            actual_cwd: PathBuf::new(),
+            product_version: "test".to_string(),
+            create: test_create_command(),
+        };
+        crate::acp::sessions::handle_session_load(
+            json!(92),
+            json!({ "sessionId": "saved-1", "mcpServers": [] }),
+            &fake.link,
+            &state,
+            &options,
+            tx,
+        )
+        .await;
+
+        let response = responses.recv().await.unwrap();
+        assert!(response["error"]["data"]["details"]
+            .as_str()
+            .unwrap()
+            .contains("one session per connection"));
+        assert!(matches!(
+            fake.commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            state.lock().await.session.as_ref().unwrap().acp_session_id,
+            "acp-1"
+        );
     }
 
     #[tokio::test]
@@ -5832,6 +6640,15 @@ mod tests {
             );
         }
 
+        let admission_update = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("admission update arrives")
+            .expect("admission channel stays open");
+        assert_eq!(
+            admission_update["params"]["update"]["sessionUpdate"],
+            json!("available_commands_update")
+        );
+
         // Events from the superseded worker are dropped; replacement worker events land.
         handle_session_event_frame(
             &fake.link,
@@ -6033,6 +6850,7 @@ mod tests {
                     types::NewSessionParams::parse(&json!({ "mcpServers": [] })),
                     loaded,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx,
@@ -6111,7 +6929,7 @@ mod tests {
             .await
             .expect("session/load settles")
             .unwrap();
-        let reply = rx.try_recv().expect("session/load response queued");
+        let reply = response_with_id(&mut rx, 12).await;
         assert_eq!(reply["id"], 12);
 
         {
@@ -6434,7 +7252,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let session_path = dir.path().join("saved-session.jsonl");
-        std::fs::write(&session_path, "{\"type\":\"session\",\"id\":\"saved-1\"}\n").unwrap();
+        std::fs::write(&session_path, r#"{"type":"session","id":"saved-1"}"#).unwrap();
         let params = types::NewSessionParams::parse(&json!({
             "cwd": dir.path().display().to_string(),
             "mcpServers": []
@@ -6658,6 +7476,7 @@ mod tests {
                     params,
                     replacement,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx,
@@ -6718,7 +7537,7 @@ mod tests {
             .await
             .expect("same-session reload settles")
             .unwrap();
-        let reply = rx.try_recv().expect("session/load response");
+        let reply = response_with_id(&mut rx, 99).await;
         assert_eq!(reply["id"], 99);
         assert!(state.lock().await.closed_input_pause_id.is_none());
         assert!(state.lock().await.closed_input_pause_key.is_none());
@@ -6935,6 +7754,7 @@ mod tests {
                     params,
                     replacement,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx,
@@ -6969,7 +7789,7 @@ mod tests {
             .await
             .expect("fail_admission settles")
             .unwrap();
-        let reply = rx.try_recv().expect("error reply");
+        let reply = response_with_id(&mut rx, 77).await;
         assert_eq!(reply["id"], 77);
         assert!(
             reply.get("error").is_some(),
@@ -7018,6 +7838,7 @@ mod tests {
                     params,
                     replacement,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx,
@@ -7071,7 +7892,7 @@ mod tests {
             .await
             .expect("same-session reload settles")
             .unwrap();
-        let reply = rx.try_recv().expect("session/load response");
+        let reply = response_with_id(&mut rx, 101).await;
         assert_eq!(reply["id"], 101);
 
         let guard = state.lock().await;
@@ -7130,6 +7951,7 @@ mod tests {
                     params,
                     replacement,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx,
@@ -7175,7 +7997,7 @@ mod tests {
             .await
             .expect("fallback success settles")
             .unwrap();
-        assert_eq!(rx.try_recv().unwrap()["id"], 102);
+        assert_eq!(response_with_id(&mut rx, 102).await["id"], 102);
         {
             let guard = state_arc.lock().await;
             assert!(guard.closed_input_pause_id.is_none());
@@ -7215,6 +8037,7 @@ mod tests {
                     params,
                     replacement2,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx2,
@@ -7274,7 +8097,7 @@ mod tests {
             .await
             .expect("concurrent live pause settles")
             .unwrap();
-        assert_eq!(rx2.try_recv().unwrap()["id"], 103);
+        assert_eq!(response_with_id(&mut rx2, 103).await["id"], 103);
         let guard2 = state2.lock().await;
         let hosted2 = guard2.session.as_ref().unwrap();
         assert_eq!(
@@ -7318,6 +8141,7 @@ mod tests {
                     params,
                     replacement3,
                     Some(Vec::new()),
+                    None,
                     &link,
                     &state,
                     tx3,
@@ -7376,7 +8200,7 @@ mod tests {
             .await
             .expect("in-flight cancel key settles")
             .unwrap();
-        assert_eq!(rx3.try_recv().unwrap()["id"], 104);
+        assert_eq!(response_with_id(&mut rx3, 104).await["id"], 104);
         let guard3 = state3.lock().await;
         let hosted3 = guard3.session.as_ref().unwrap();
         assert!(hosted3.input_pause_id.is_none());

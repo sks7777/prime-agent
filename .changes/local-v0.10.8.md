@@ -1,0 +1,1 @@
+- Fixed ACP session resume so restored threads keep their existing session and history instead of silently starting fresh.

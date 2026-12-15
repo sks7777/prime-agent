@@ -5,22 +5,27 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pa_types::daemon::{DaemonCommand, DaemonSessionLifecycle};
+use pa_types::daemon::{DaemonCommand, DaemonErrorInfo, DaemonSessionLifecycle};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use super::daemon::{
-    admit_session, attach_daemon_session, create_daemon_session, detach_daemon_session,
+    admit_session, attach_daemon_session, detach_daemon_session, replace_connection_servers,
     reserve_session_slot, resolve_attached_daemon_session, resolve_session_mcp_servers,
     summary_str, DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
 };
 use super::jsonrpc;
 use super::producer::FrameSink;
 use super::types::{self, AcpSessionUpdate, TextBlock};
+use super::wire_config::fetch_connection_state;
 use super::wire_events::{wire_updates, WireMappingState};
 
 /// The most session files one `session/list` page folds.
 const LIST_PAGE_FILES: u64 = 100;
+
+fn trace_load(id: &Value, session_id: &str, stage: &str) {
+    eprintln!("acp.session_load request_id={id} acp_session_id={session_id} stage={stage}");
+}
 
 /// `session/list`: one page of the saved catalog as ACP `SessionInfo`
 /// rows. The cursor is the catalog's own `nextCursor`.
@@ -110,9 +115,10 @@ async fn saved_sessions(
 }
 
 /// `session/load`: open the saved session the id names, bind the
-/// connection to it, and host it like `session/new`, replaying its
-/// conversation before the response.
-#[allow(dead_code)] // superseded by daemon.rs handle_session_load (PRIME-53)
+/// connection to it, and host it like `session/new`. The whole operation
+/// shares the normal
+/// daemon request budget so a stuck catalog, create, attach, or admission
+/// cannot leave the ACP request pending indefinitely.
 pub(super) async fn handle_session_load(
     id: Value,
     params: Value,
@@ -121,22 +127,134 @@ pub(super) async fn handle_session_load(
     options: &DaemonAcpOptions,
     tx: FrameSink,
 ) {
-    if !reserve_session_slot(&id, state, &tx).await {
-        return;
-    }
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_string();
+    let (previous_binding, previous_mcp_names, previous_closed_pause) = {
+        let guard = state.lock().await;
+        (
+            guard.binding.clone(),
+            guard.mcp_server_names.clone(),
+            (
+                guard.closed_input_pause_key.clone(),
+                guard.closed_input_pause_id.clone(),
+            ),
+        )
+    };
+    let load = handle_session_load_inner(
+        id.clone(),
+        params,
+        &session_id,
+        link,
+        state,
+        options,
+        tx.clone(),
+    );
+    tokio::pin!(load);
+    let result = tokio::select! {
+        biased;
+        () = tokio::time::sleep(super::daemon::REQUEST_TIMEOUT) => Err(()),
+        () = &mut load => Ok(()),
+    };
+    if let Ok(()) = result {
+        trace_load(&id, &session_id, "finished");
+    } else {
+        let timeout_ms = super::daemon::REQUEST_TIMEOUT.as_millis();
+        trace_load(&id, &session_id, "timeout_cleanup");
+        let (candidate, candidate_owner, candidate_has_mcp) = {
+            let mut guard = state.lock().await;
+            let candidate = guard
+                .pending_load_active_session_id
+                .clone()
+                .or_else(|| {
+                    guard
+                        .session
+                        .as_ref()
+                        .map(|hosted| hosted.daemon_active_session_id.clone())
+                })
+                .or_else(|| {
+                    (guard.binding.active_session_id != previous_binding.active_session_id)
+                        .then(|| guard.binding.active_session_id.clone())
+                });
+            let candidate_owner = guard.pending_load_mcp_owner_id.clone().unwrap_or_default();
+            let candidate_has_mcp = !guard.mcp_server_names.is_empty();
+            if let Some(candidate) = candidate
+                .as_ref()
+                .filter(|candidate| candidate.as_str() != previous_binding.active_session_id)
+            {
+                guard
+                    .cancelled_load_active_session_ids
+                    .insert(candidate.clone());
+            }
+            guard.session = None;
+            guard.binding = previous_binding.clone();
+            guard.pending_load_active_session_id.clone_from(&candidate);
+            (candidate, candidate_owner, candidate_has_mcp)
+        };
+        if let Some(candidate) = candidate {
+            if candidate != previous_binding.active_session_id
+                && !candidate_owner.is_empty()
+                && candidate_has_mcp
+            {
+                trace_load(&id, &session_id, "timeout_mcp_clear");
+                let _ = replace_connection_servers(link, &candidate, &candidate_owner, &[]).await;
+            }
+            cleanup_failed_pending_load(link, state, &candidate, false).await;
+        } else {
+            let mut guard = state.lock().await;
+            guard.pending_load_active_session_id = None;
+            guard.pending_load_mcp_owner_id = None;
+        }
+        let mut guard = state.lock().await;
+        guard.session_new_in_flight = false;
+        guard.mcp_server_names = previous_mcp_names;
+        guard.closed_input_pause_key = previous_closed_pause.0;
+        guard.closed_input_pause_id = previous_closed_pause.1;
+        drop(guard);
+        trace_load(&id, &session_id, "timeout");
+        let _ = tx.send(super::internal_error(
+            &id,
+            &format!("prime-agent ACP session/load timed out after {timeout_ms} ms"),
+        ));
+    }
+}
+
+async fn handle_session_load_inner(
+    id: Value,
+    params: Value,
+    session_id: &str,
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    options: &DaemonAcpOptions,
+    tx: FrameSink,
+) {
+    trace_load(&id, session_id, "reserve");
+    if !reserve_session_slot(&id, state, &tx).await {
+        return;
+    }
     let params = types::NewSessionParams::parse(&params);
+    trace_load(&id, session_id, "open");
     match open_saved_session(&id, session_id, &params, link, state, options).await {
         Ok((binding, history)) => {
-            admit_session(id, params, binding, Some(history), link, state, tx).await;
+            trace_load(&id, session_id, "admit");
+            admit_session(
+                id,
+                params,
+                binding,
+                Some(history),
+                Some(session_id),
+                link,
+                state,
+                tx,
+            )
+            .await;
         }
         Err(error_response) => {
             let mut guard = state.lock().await;
-            guard.pending_load_active_session_id = None;
             guard.session_new_in_flight = false;
+            guard.pending_load_active_session_id = None;
             drop(guard);
             let _ = tx.send(error_response);
         }
@@ -158,15 +276,50 @@ pub(super) async fn open_saved_session(
 ) -> Result<(DaemonBinding, Vec<Value>), Value> {
     let internal = |error: anyhow::Error| super::internal_error(id, &format!("{error:#}"));
     let bound = state.lock().await.binding.clone();
-    let catalog = saved_sessions(link, &bound.active_session_id, None, None)
-        .await
-        .map_err(internal)?;
-    let Some(row) = catalog["sessions"]
-        .as_array()
+    trace_load(id, session_id, "catalog");
+    let catalog = match saved_sessions(link, &bound.active_session_id, None, None).await {
+        Ok(c) => c,
+        Err(e) => {
+            trace_load(id, session_id, "catalog_failed");
+            return Err(internal(e));
+        }
+    };
+    let sessions = catalog["sessions"].as_array();
+    // None: no registry identity; Some(None): legacy entry; Some(Some): the
+    // prior ACP connection's MCP owner was recorded for safe handoff.
+    let mut registry_mcp_owner = None;
+    let requested_id = sessions
         .into_iter()
         .flatten()
-        .find(|row| row["id"].as_str() == Some(session_id))
-    else {
+        .find(|row| row["id"].as_str() == Some(session_id));
+    // bb resumes with the ACP session id from `session/new`, which is not the
+    // runtime session id the catalog rows carry. Resolve it through the
+    // cross-process registry before treating the id as unknown.
+    let row = if let Some(row) = requested_id {
+        Some(row)
+    } else {
+        // The registry lives in the bound session's session directory, the
+        // same source the fork handler reads it from.
+        let process_state = fetch_connection_state(link, &bound.active_session_id).await;
+        let session_dir = process_state
+            .as_ref()
+            .and_then(|s| s.get("sessionDir"))
+            .and_then(Value::as_str)
+            .map(Path::new);
+        let resolved = session_dir.and_then(|session_dir| {
+            super::session_registry::resolve_session(session_dir, session_id)
+        });
+        registry_mcp_owner = resolved
+            .as_ref()
+            .map(|resolved| resolved.entry.mcp_owner_id.clone());
+        let runtime_session_id = resolved.and_then(|resolved| resolved.entry.runtime_session_id);
+        sessions
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"].as_str() == runtime_session_id.as_deref())
+    };
+    let Some(row) = row else {
+        trace_load(id, session_id, "not_found");
         return Err(jsonrpc::error_response(
             id,
             jsonrpc::INVALID_PARAMS,
@@ -175,7 +328,10 @@ pub(super) async fn open_saved_session(
         ));
     };
     let cwd = row["cwd"].as_str().unwrap_or_default();
-    resolve_session_mcp_servers(id, &params.mcp_servers, Path::new(cwd))?;
+    if let Err(e) = resolve_session_mcp_servers(id, &params.mcp_servers, Path::new(cwd)) {
+        trace_load(id, session_id, "mcp_failed");
+        return Err(e);
+    }
     let mut create = options.create.clone();
     if let DaemonCommand::Create {
         session_path,
@@ -192,26 +348,167 @@ pub(super) async fn open_saved_session(
             config["cwd"] = json!(cwd);
         }
     }
-    let summary = create_daemon_session(link, create)
-        .await
-        .map_err(internal)?;
+    // When the previous ACP process was killed (bb idle reap), its worker
+    // may still hold the session-file lease. The create-reuse logic waits
+    // up to 20 s for a stopping worker, but a live holder returns
+    // `SessionAlreadyActive` with the holder's `active_session_id` in the
+    // typed `error_info`. TS parity: reattach to the live holder instead of
+    // trying to kill it — a live holder keeps the full session history, and
+    // reattach streams the snapshot from the already-active session so the
+    // load preserves it. Without this, session/load fails and the bridge
+    // falls back to session/new (the "could not restore" split).
+    trace_load(id, session_id, "create");
+    let mut attempt = 0u32;
+    let mut existing_holder = false;
+    let mut last_error: String;
+    let summary = loop {
+        trace_load(id, session_id, "create");
+        let response = match link.request(create.clone()).await {
+            Ok(response) => response,
+            Err(error) => return Err(internal(error)),
+        };
+        if response.success {
+            break response.data.unwrap_or(Value::Null);
+        }
+        trace_load(id, session_id, "create_rejected");
+        last_error = response.error.clone().unwrap_or_default();
+        let holder_id = response.error_info.as_ref().and_then(|info| match info {
+            DaemonErrorInfo::SessionAlreadyActive {
+                active_session_id, ..
+            } => active_session_id.clone(),
+            _ => None,
+        });
+        match holder_id {
+            Some(holder_id) if holder_id == bound.active_session_id => {
+                // Self-hosted: this worker already hosts the target file.
+                // Re-request the connection state as the summary.
+                trace_load(id, session_id, "reuse");
+                existing_holder = true;
+                break fetch_connection_state(link, &bound.active_session_id)
+                    .await
+                    .unwrap_or(Value::Null);
+            }
+            Some(holder_id) => {
+                // Foreign live holder: Create/reuse remains primary; Reattach
+                // is the compatibility fallback. A failed reattach may be a
+                // stale holder, so it enters the bounded recovery below.
+                trace_load(id, session_id, "reattach_compatibility_fallback");
+                let reattach = link
+                    .request(DaemonCommand::Reattach {
+                        id: None,
+                        active_session_id: bound.active_session_id.clone(),
+                        target_active_session_id: holder_id.clone(),
+                        client_id: None,
+                        capabilities: None,
+                        resume_cursor: None,
+                        telemetry_disabled: None,
+                        recovery_config: None,
+                        env: None,
+                        launch_env: None,
+                        rest: Map::default(),
+                    })
+                    .await;
+                match reattach {
+                    Ok(response) if response.success => {
+                        if let Some(summary) = response
+                            .data
+                            .filter(|data| data.get("sessionId").and_then(Value::as_str).is_some())
+                        {
+                            existing_holder = true;
+                            break summary;
+                        }
+                        let summary = fetch_connection_state(link, &holder_id)
+                            .await
+                            .unwrap_or(Value::Null);
+                        if summary.get("sessionId").and_then(Value::as_str).is_none() {
+                            return Err(internal(anyhow::anyhow!(
+                                "reattached holder returned no runtime session identity"
+                            )));
+                        }
+                        existing_holder = true;
+                        break summary;
+                    }
+                    Ok(response) => {
+                        last_error = response.error.unwrap_or_else(|| {
+                            "reattach to the previous session holder failed".to_string()
+                        });
+                    }
+                    Err(error) => last_error = error.to_string(),
+                }
+                trace_load(id, session_id, "reattach_failed");
+            }
+            None => trace_load(id, session_id, "create_failed_untyped"),
+        }
+
+        // A dead ACP process can leave an orphan lease even when the error is
+        // untyped. Match the old fork recovery: sweep once, retry, then target
+        // only an unattended holder and retry once more. No retry sleeps: the
+        // surrounding session/load deadline bounds all three attempts.
+        match attempt {
+            0 => {
+                trace_load(id, session_id, "orphan_sweep");
+                let _ = link
+                    .request(DaemonCommand::TriggerOrphanSweep {
+                        id: None,
+                        rest: Map::default(),
+                    })
+                    .await;
+            }
+            1 => {
+                trace_load(id, session_id, "passivate_stale_holder");
+                let _ = link
+                    .request(DaemonCommand::PassivateFileHolder {
+                        id: None,
+                        session_path: row["path"].as_str().map(str::to_string),
+                        rest: Map::default(),
+                    })
+                    .await;
+            }
+            _ => return Err(internal(anyhow::anyhow!(last_error))),
+        }
+        attempt += 1;
+    };
     let active_session_id = summary_str(&summary, "activeSessionId");
+    let mcp_owner_id = match registry_mcp_owner {
+        Some(Some(owner)) => {
+            trace_load(id, session_id, "mcp_owner_handoff");
+            owner
+        }
+        Some(None) if existing_holder => {
+            // Upgrade path: the registry predates owner handoff, but typed
+            // Create/Reattach proved this is the existing resident. Keep its
+            // installed MCP configuration instead of replacing it under a
+            // fresh owner. An empty owner is local-only and never goes on the
+            // wire; a newly created worker never takes this branch.
+            trace_load(id, session_id, "mcp_legacy_adopt");
+            String::new()
+        }
+        _ => bound.mcp_owner_id.clone(),
+    };
     // Loading the session this connection already hosts keeps the binding.
     if active_session_id == bound.active_session_id {
         let history = fetch_history(link, &active_session_id)
             .await
             .map_err(internal)?;
-        return Ok((bound, history));
+        let mut resumed = bound;
+        resumed.mcp_owner_id = mcp_owner_id;
+        return Ok((resumed, history));
     }
     let mut loaded = DaemonBinding {
         active_session_id,
         session_id: summary_str(&summary, "sessionId"),
         cwd: PathBuf::from(summary_str(&summary, "cwd")),
         client_owned: false,
-        mcp_owner_id: bound.mcp_owner_id.clone(),
+        mcp_owner_id,
     };
-    state.lock().await.pending_load_active_session_id = Some(loaded.active_session_id.clone());
+    {
+        let mut guard = state.lock().await;
+        guard.pending_load_active_session_id = Some(loaded.active_session_id.clone());
+        guard.pending_load_mcp_owner_id = Some(loaded.mcp_owner_id.clone());
+    }
+    trace_load(id, session_id, "attach");
     if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
+        trace_load(id, session_id, "attach_failed");
         cleanup_failed_pending_load(link, state, &loaded.active_session_id, true).await;
         return Err(internal(error));
     }
@@ -229,6 +526,7 @@ pub(super) async fn open_saved_session(
             Ok((loaded, history))
         }
         Err(error) => {
+            trace_load(id, session_id, "history_failed");
             cleanup_failed_pending_load(link, state, &loaded.active_session_id, false).await;
             Err(internal(error))
         }
@@ -256,6 +554,7 @@ pub(super) async fn cleanup_failed_pending_load(
                 || current == guard.binding.active_session_id
             {
                 guard.pending_load_active_session_id = None;
+                guard.pending_load_mcp_owner_id = None;
                 return None;
             }
             // Keep `pending_load_active_session_id` tracked across `detach`
@@ -275,6 +574,7 @@ pub(super) async fn cleanup_failed_pending_load(
             .is_none_or(|id| id == detached);
         if unchanged {
             guard.pending_load_active_session_id = None;
+            guard.pending_load_mcp_owner_id = None;
             return;
         }
     }
