@@ -151,7 +151,11 @@ pub fn register_admission(
                 .as_deref()
                 .is_some_and(|file_path| PathBuf::from(file_path).exists()) =>
         {
-            if existing.mcp_owner_id != owner {
+            // An empty owner must not erase a recorded handoff: the legacy
+            // record_mcp_owner skipped empty owners, and clearing the
+            // recorded owner makes a later loader treat the session as
+            // unowned instead of reusing the incumbent's MCP owner.
+            if owner.is_some() && existing.mcp_owner_id != owner {
                 if let Some(entry) = registry.get_mut(session_id) {
                     entry.mcp_owner_id = owner;
                 }
@@ -543,5 +547,35 @@ mod tests {
         );
         let entry = resolve_session(&session_dir, "acp-1").unwrap().entry;
         assert_eq!(entry.mcp_owner_id.as_deref(), Some("owner-1"));
+    }
+
+    #[test]
+    fn register_admission_with_empty_owner_preserves_existing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&session_dir).unwrap();
+
+        let session_file = session_dir.join("existing.jsonl");
+        std::fs::write(&session_file, r#"{"type":"session","id":"runtime-1"}"#).unwrap();
+
+        register_admission(
+            &session_dir,
+            "acp-1",
+            Some("runtime-1".to_string()),
+            Some(session_file.to_string_lossy().to_string()),
+            &dir.path().to_string_lossy(),
+            "recorded-owner",
+        );
+        // An empty owner must not erase the recorded handoff.
+        register_admission(
+            &session_dir,
+            "acp-1",
+            Some("runtime-NEW".to_string()),
+            Some(session_file.to_string_lossy().to_string()),
+            &dir.path().to_string_lossy(),
+            "",
+        );
+        let entry = resolve_session(&session_dir, "acp-1").unwrap().entry;
+        assert_eq!(entry.mcp_owner_id.as_deref(), Some("recorded-owner"));
     }
 }
