@@ -2081,16 +2081,14 @@ pub(crate) async fn admit_session(
             .map(str::to_string);
         let reg_cwd = sv.get("cwd").and_then(Value::as_str).map(str::to_string);
         if let (Some(session_dir), Some(reg_cwd)) = (session_dir, reg_cwd) {
-            let _ = super::session_registry::register_session_if_absent(
+            // One read-modify-write for the registration and the owner
+            // handoff; the registry is written only when it changed.
+            super::session_registry::register_admission(
                 Path::new(session_dir),
                 &acp_session_id,
                 runtime_id,
                 session_file,
                 &reg_cwd,
-            );
-            super::session_registry::record_mcp_owner(
-                Path::new(session_dir),
-                &acp_session_id,
                 &binding.mcp_owner_id,
             );
         }

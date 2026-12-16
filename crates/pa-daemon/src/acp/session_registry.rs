@@ -124,41 +124,57 @@ pub fn register_session(
     write_registry(session_dir, &registry);
 }
 
-/// Register a session only if no entry for `session_id` already exists
-/// with a `session_file` that points to an existing file on disk.
+/// Record one successful session admission in a single read-modify-write:
+/// register the ACP id (unless a live entry already exists) and record the
+/// connection's MCP owner.
 ///
-/// This prevents a repeated `session/new` (e.g. bb reconnecting) from
-/// overwriting a valid registry entry with a stale one. Returns `true`
-/// when the entry was inserted, `false` when the existing entry was kept.
-#[must_use]
-pub fn register_session_if_absent(
+/// An existing entry whose recorded session file still exists is kept, so
+/// a repeated `session/new` (e.g. bb reconnecting) cannot overwrite a valid
+/// entry with a stale one; only its owner is refreshed when it changed.
+/// The registry is written at most once, and only when something changed.
+pub fn register_admission(
     session_dir: &Path,
     session_id: &str,
     runtime_session_id: Option<String>,
     session_file: Option<String>,
     cwd: &str,
-) -> bool {
+    mcp_owner_id: &str,
+) {
     let mut registry = read_registry(session_dir);
     prune_registry(&mut registry, now_millis());
-    if let Some(existing) = registry.get(session_id) {
-        if let Some(file_path) = existing.session_file.as_deref() {
-            if PathBuf::from(file_path).exists() {
-                return false;
+    let owner = (!mcp_owner_id.is_empty()).then(|| mcp_owner_id.to_string());
+    let mut changed = false;
+    match registry.get(session_id) {
+        Some(existing)
+            if existing
+                .session_file
+                .as_deref()
+                .is_some_and(|file_path| PathBuf::from(file_path).exists()) =>
+        {
+            if existing.mcp_owner_id != owner {
+                if let Some(entry) = registry.get_mut(session_id) {
+                    entry.mcp_owner_id = owner;
+                }
+                changed = true;
             }
         }
+        _ => {
+            registry.insert(
+                session_id.to_string(),
+                AcpSessionRegistryEntry {
+                    runtime_session_id,
+                    session_file,
+                    mcp_owner_id: owner,
+                    cwd: cwd.to_string(),
+                    created_at: now_millis(),
+                },
+            );
+            changed = true;
+        }
     }
-    registry.insert(
-        session_id.to_string(),
-        AcpSessionRegistryEntry {
-            runtime_session_id,
-            session_file,
-            mcp_owner_id: None,
-            cwd: cwd.to_string(),
-            created_at: now_millis(),
-        },
-    );
-    write_registry(session_dir, &registry);
-    true
+    if changed {
+        write_registry(session_dir, &registry);
+    }
 }
 
 /// Search the registry for an entry whose `cwd` matches `cwd` and whose
@@ -460,16 +476,16 @@ mod tests {
             &dir.path().to_string_lossy(),
         );
 
-        // Attempt to re-register with different runtime data — should be
-        // rejected because the existing file still exists.
-        let inserted = register_session_if_absent(
+        // Attempt to re-register with different runtime data — the live
+        // entry is kept because its session file still exists.
+        register_admission(
             &session_dir,
             "acp-1",
             Some("runtime-NEW".to_string()),
             Some("/tmp/other.jsonl".to_string()),
             &dir.path().to_string_lossy(),
+            "",
         );
-        assert!(!inserted);
 
         // The original entry is preserved.
         let resolved = resolve_session(&session_dir, "acp-1").unwrap();
@@ -494,15 +510,15 @@ mod tests {
             "/tmp",
         );
 
-        // register_session_if_absent should overwrite since the file is gone.
-        let inserted = register_session_if_absent(
+        // The entry is overwritten because its file is gone.
+        register_admission(
             &session_dir,
             "acp-1",
             Some("runtime-2".to_string()),
             Some("/tmp/new.jsonl".to_string()),
             "/tmp",
+            "",
         );
-        assert!(inserted);
 
         let resolved = resolve_session(&session_dir, "acp-1").unwrap();
         assert_eq!(
@@ -517,14 +533,15 @@ mod tests {
         let session_dir = dir.path().join("sessions");
         std::fs::create_dir_all(&session_dir).unwrap();
 
-        let inserted = register_session_if_absent(
+        register_admission(
             &session_dir,
             "acp-1",
             Some("runtime-1".to_string()),
             Some("/tmp/session.jsonl".to_string()),
             "/tmp",
+            "owner-1",
         );
-        assert!(inserted);
-        assert!(resolve_session(&session_dir, "acp-1").is_some());
+        let entry = resolve_session(&session_dir, "acp-1").unwrap().entry;
+        assert_eq!(entry.mcp_owner_id.as_deref(), Some("owner-1"));
     }
 }
