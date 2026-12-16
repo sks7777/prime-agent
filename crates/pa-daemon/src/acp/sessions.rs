@@ -184,9 +184,7 @@ pub(super) async fn handle_session_load(
                 .as_ref()
                 .filter(|candidate| candidate.as_str() != previous_binding.active_session_id)
             {
-                guard
-                    .cancelled_load_active_session_ids
-                    .insert(candidate.clone());
+                guard.cancel_load_candidate(candidate);
             }
             guard.session = None;
             guard.binding = previous_binding.clone();
@@ -199,7 +197,14 @@ pub(super) async fn handle_session_load(
                 && candidate_has_mcp
             {
                 trace_load(&id, &session_id, "timeout_mcp_clear");
-                let _ = replace_connection_servers(link, &candidate, &candidate_owner, &[]).await;
+                let _ = replace_connection_servers(
+                    link,
+                    &candidate,
+                    &candidate_owner,
+                    super::daemon::McpInstall::Replace,
+                    &[],
+                )
+                .await;
             }
             cleanup_failed_pending_load(link, state, &candidate, false).await;
         } else {
@@ -237,7 +242,7 @@ async fn handle_session_load_inner(
     let params = types::NewSessionParams::parse(&params);
     trace_load(&id, session_id, "open");
     match open_saved_session(&id, session_id, &params, link, state, options).await {
-        Ok((binding, history)) => {
+        Ok((binding, history, install)) => {
             trace_load(&id, session_id, "admit");
             admit_session(
                 id,
@@ -245,6 +250,7 @@ async fn handle_session_load_inner(
                 binding,
                 Some(history),
                 Some(session_id),
+                install,
                 link,
                 state,
                 tx,
@@ -264,8 +270,9 @@ async fn handle_session_load_inner(
 /// Check the requested MCP servers against the saved session's cwd, open
 /// the session through the daemon's create (which reuses the live worker
 /// already serving the file), attach it, and read its stored conversation.
-/// Returns the session's binding; `admit_session` rebinds the connection
-/// once the admission succeeded. `Err` is the request's error response.
+/// Returns the session's binding and how `admit_session` installs the ACP
+/// MCP servers; the connection rebinds once the admission succeeded.
+/// `Err` is the request's error response.
 pub(super) async fn open_saved_session(
     id: &Value,
     session_id: &str,
@@ -273,7 +280,7 @@ pub(super) async fn open_saved_session(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
     options: &DaemonAcpOptions,
-) -> Result<(DaemonBinding, Vec<Value>), Value> {
+) -> Result<(DaemonBinding, Vec<Value>, super::daemon::McpInstall), Value> {
     let internal = |error: anyhow::Error| super::internal_error(id, &format!("{error:#}"));
     let bound = state.lock().await.binding.clone();
     trace_load(id, session_id, "catalog");
@@ -469,6 +476,12 @@ pub(super) async fn open_saved_session(
         attempt += 1;
     };
     let active_session_id = summary_str(&summary, "activeSessionId");
+    // A typed Create/Reattach proof (`existing_holder`) shows the live
+    // resident serves this runtime; a registry-resolved load then installs
+    // under adoption semantics and never trusts the (possibly stale or
+    // lost) recorded owner as a replacement owner. Without the proof the
+    // recorded owner still fences the handoff, like v0.10.7.
+    let mcp_adopt = registry_mcp_owner.is_some() && existing_holder;
     let mcp_owner_id = match registry_mcp_owner {
         Some(Some(owner)) => {
             trace_load(id, session_id, "mcp_owner_handoff");
@@ -476,14 +489,19 @@ pub(super) async fn open_saved_session(
         }
         Some(None) if existing_holder => {
             // Upgrade path: the registry predates owner handoff, but typed
-            // Create/Reattach proved this is the existing resident. Keep its
-            // installed MCP configuration instead of replacing it under a
-            // fresh owner. An empty owner is local-only and never goes on the
-            // wire; a newly created worker never takes this branch.
+            // Create/Reattach proved this is the existing resident. Install
+            // under the connection's own owner with adoption semantics: an
+            // equal foreign config is attached non-owning, a competing one
+            // is rejected instead of silently replaced.
             trace_load(id, session_id, "mcp_legacy_adopt");
-            String::new()
+            bound.mcp_owner_id.clone()
         }
         _ => bound.mcp_owner_id.clone(),
+    };
+    let install = if mcp_adopt {
+        super::daemon::McpInstall::Adopt
+    } else {
+        super::daemon::McpInstall::Replace
     };
     // Loading the session this connection already hosts keeps the binding.
     if active_session_id == bound.active_session_id {
@@ -492,7 +510,7 @@ pub(super) async fn open_saved_session(
             .map_err(internal)?;
         let mut resumed = bound;
         resumed.mcp_owner_id = mcp_owner_id;
-        return Ok((resumed, history));
+        return Ok((resumed, history, install));
     }
     let mut loaded = DaemonBinding {
         active_session_id,
@@ -523,7 +541,7 @@ pub(super) async fn open_saved_session(
             if let Some(current) = state.lock().await.pending_load_active_session_id.clone() {
                 loaded.active_session_id = current;
             }
-            Ok((loaded, history))
+            Ok((loaded, history, install))
         }
         Err(error) => {
             trace_load(id, session_id, "history_failed");

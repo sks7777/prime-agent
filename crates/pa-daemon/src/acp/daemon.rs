@@ -50,6 +50,15 @@ const PROMPT_RECOVERY_PROBE_MS: u64 = 2_000;
 /// Response timeout for session-scoped commands.
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a canceled load candidate's tombstone fences late binding
+/// frames: twice the load deadline covers a supersede still streaming
+/// from the just-canceled load without fencing unrelated later epochs.
+const CANCELLED_LOAD_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// The tombstone map holds recently canceled candidates only; inserting
+/// beyond the limit evicts the oldest tombstone.
+const CANCELLED_LOAD_TOMBSTONE_LIMIT: usize = 8;
+
 /// One frame the link's reader classified, in wire order.
 enum ReadFrame {
     Response(DaemonResponse),
@@ -343,8 +352,8 @@ pub(crate) struct DaemonBinding {
     /// The create's `client_owned` lifecycle (`--no-session`): the
     /// session ends with the connection.
     pub(crate) client_owned: bool,
-    /// Empty only for a legacy same-resident load that adopts the existing
-    /// MCP configuration without an ownership-fenced replacement.
+    /// The connection's owner of the ACP MCP configuration it installs;
+    /// also the lease identity the worker registers for the connection.
     pub(crate) mcp_owner_id: String,
 }
 
@@ -390,6 +399,21 @@ struct ActiveTurn {
     cancelled: bool,
 }
 
+/// How admission installs ACP MCP servers on the shared session config.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum McpInstall {
+    /// Replace the shared config under the connection's own owner (a
+    /// fresh session, a foreign-client load, or a fork).
+    #[default]
+    Replace,
+    /// Non-owning adoption for a proven same-runtime live resident:
+    /// install only when the shared config is unowned or already owned
+    /// by this connection's owner, attach without modification when an
+    /// equal config is owned by another live client, and reject a
+    /// competing config.
+    Adopt,
+}
+
 /// The ACP transport state: one hosted session at most.
 #[derive(Default)]
 pub(crate) struct DaemonAcpState {
@@ -404,8 +428,10 @@ pub(crate) struct DaemonAcpState {
     /// rollback can clear only that candidate's installed configuration.
     pub(crate) pending_load_mcp_owner_id: Option<String>,
     /// Distinct candidates canceled by a load deadline. Late binding frames
-    /// stay fenced until a retry admits that candidate successfully.
-    pub(crate) cancelled_load_active_session_ids: std::collections::HashSet<String>,
+    /// stay fenced only while the tombstone is fresh (the candidate's load
+    /// was pending or recently canceled), so abandoned candidates from an
+    /// earlier epoch never accumulate.
+    pub(crate) cancelled_load_active_session_ids: HashMap<String, std::time::Instant>,
     /// In-flight re-host `attach` completion watches keyed by replacement
     /// `activeSessionId` so requests targeting that worker wait for
     /// subscription before sending commands like `PromptAndWait`.
@@ -418,6 +444,40 @@ pub(crate) struct DaemonAcpState {
     /// connection rides out the shutdown and re-attaches on the
     /// replacement daemon (PRIME-55).
     pub(crate) shutdown_recovery_pending: bool,
+}
+
+impl DaemonAcpState {
+    /// Fence a timed-out load candidate's late binding frames.
+    pub(crate) fn cancel_load_candidate(&mut self, active_session_id: &str) {
+        self.cancelled_load_active_session_ids
+            .retain(|_, inserted| inserted.elapsed() < CANCELLED_LOAD_TOMBSTONE_TTL);
+        while self.cancelled_load_active_session_ids.len() >= CANCELLED_LOAD_TOMBSTONE_LIMIT {
+            let Some(oldest) = self
+                .cancelled_load_active_session_ids
+                .iter()
+                .min_by_key(|(_, inserted)| *inserted)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.cancelled_load_active_session_ids.remove(&oldest);
+        }
+        self.cancelled_load_active_session_ids
+            .insert(active_session_id.to_string(), std::time::Instant::now());
+    }
+
+    /// Whether late binding frames for a canceled candidate stay fenced.
+    pub(crate) fn load_candidate_cancelled(&self, active_session_id: &str) -> bool {
+        self.cancelled_load_active_session_ids
+            .get(active_session_id)
+            .is_some_and(|inserted| inserted.elapsed() < CANCELLED_LOAD_TOMBSTONE_TTL)
+    }
+
+    /// A retry admitted the candidate; drop its tombstone.
+    pub(crate) fn admit_load_candidate(&mut self, active_session_id: &str) {
+        self.cancelled_load_active_session_ids
+            .remove(active_session_id);
+    }
 }
 
 /// Serve the daemon-attached ACP mode until stdin closes. The caller
@@ -758,10 +818,7 @@ async fn handle_session_binding_frame(
     }
     let attach_tx = {
         let mut guard = state.lock().await;
-        if guard
-            .cancelled_load_active_session_ids
-            .contains(active_session_id)
-        {
+        if guard.load_candidate_cancelled(active_session_id) {
             return false;
         }
         let mut rebound = false;
@@ -1547,7 +1604,18 @@ async fn handle_session_new(
     }
     let params = types::NewSessionParams::parse(&params);
     let binding = state.lock().await.binding.clone();
-    admit_session(id, params, binding, None, None, link, state, tx).await;
+    admit_session(
+        id,
+        params,
+        binding,
+        None,
+        None,
+        McpInstall::Replace,
+        link,
+        state,
+        tx,
+    )
+    .await;
 }
 
 /// Reserve the connection's one session slot for a `session/new` or
@@ -1585,6 +1653,9 @@ pub(crate) async fn admit_session(
     // The ACP session id a `session/load` resumed with; `None` for a new
     // session, which keeps its fresh random id.
     resumed_session_id: Option<&str>,
+    // How the shared ACP MCP config is installed; adoption applies only
+    // to a registry-resolved load whose live holder was proven same-runtime.
+    install: McpInstall,
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
     tx: producer::FrameSink,
@@ -1669,15 +1740,15 @@ pub(crate) async fn admit_session(
         mirror_rebind_attempted: false,
     };
     // The ACP MCP servers ride the wire command, not a local manager. An
-    // empty owner is the legacy same-resident adoption path: leave the
-    // already-installed configuration untouched.
-    let replace_skipped = binding.mcp_owner_id.is_empty()
-        || (resolved.is_empty() && state.lock().await.mcp_server_names.is_empty());
-    if !replace_skipped {
+    // adopted shared config keeps the incumbent's servers, so this
+    // connection records no names and never clears them.
+    if !(resolved.is_empty() && state.lock().await.mcp_server_names.is_empty()) {
         // A failed response does not prove the worker rejected this list.
         // Keep the names until a clear is acknowledged, even if the
-        // best-effort clear below also loses its acknowledgement.
-        if !resolved.is_empty() {
+        // best-effort clear below also loses its acknowledgement. An
+        // adopted config is never owned by this connection, so it records
+        // no names.
+        if !resolved.is_empty() && install == McpInstall::Replace {
             state.lock().await.mcp_server_names = resolved
                 .iter()
                 .map(pa_core::mcp::AcpMcpServerConfig::name)
@@ -1690,6 +1761,7 @@ pub(crate) async fn admit_session(
             link,
             &mcp_target_session_id,
             &binding.mcp_owner_id,
+            install,
             &resolved,
         )
         .await
@@ -1857,9 +1929,7 @@ pub(crate) async fn admit_session(
                 .active_session_id
                 .clone_from(&current.daemon_active_session_id);
         }
-        guard
-            .cancelled_load_active_session_ids
-            .remove(&rebound.active_session_id);
+        guard.admit_load_candidate(&rebound.active_session_id);
         guard.pending_load_mcp_owner_id = None;
         guard.binding = rebound;
     }
@@ -2035,20 +2105,39 @@ pub(crate) fn resolve_session_mcp_servers(
     Ok(resolved)
 }
 
+/// Send one ACP MCP server replacement (or clear) to the daemon worker.
+/// Returns whether the worker adopted a foreign-owned shared config as a
+/// non-owning attachment instead of installing.
 pub(super) async fn replace_connection_servers(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     owner_id: &str,
+    install: McpInstall,
     resolved: &[pa_core::mcp::AcpMcpServerConfig],
-) -> anyhow::Result<()> {
-    link.request_ok(DaemonCommand::ReplaceAcpMcpServers {
-        id: None,
-        active_session_id: daemon_session_id.to_string(),
-        owner_id: owner_id.to_string(),
-        servers: serde_json::to_value(resolved)?,
-        rest: Map::default(),
-    })
-    .await
+) -> anyhow::Result<bool> {
+    let response = link
+        .request(DaemonCommand::ReplaceAcpMcpServers {
+            id: None,
+            active_session_id: daemon_session_id.to_string(),
+            owner_id: owner_id.to_string(),
+            lease_id: Some(owner_id.to_string()),
+            adopt: install == McpInstall::Adopt,
+            servers: serde_json::to_value(resolved)?,
+            rest: Map::default(),
+        })
+        .await?;
+    if !response.success {
+        anyhow::bail!(response
+            .error
+            .unwrap_or_else(|| "unknown error".to_string()));
+    }
+    let adopted = response
+        .data
+        .as_ref()
+        .and_then(|data| data.get("adopted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(adopted)
 }
 
 async fn clear_connection_servers(
@@ -2057,7 +2146,7 @@ async fn clear_connection_servers(
     owner_id: &str,
     state: &Arc<Mutex<DaemonAcpState>>,
 ) -> anyhow::Result<()> {
-    replace_connection_servers(link, daemon_session_id, owner_id, &[]).await?;
+    replace_connection_servers(link, daemon_session_id, owner_id, McpInstall::Replace, &[]).await?;
     state.lock().await.mcp_server_names.clear();
     Ok(())
 }
@@ -3489,6 +3578,7 @@ async fn handle_session_fork(
             link,
             &binding.active_session_id,
             &binding.mcp_owner_id,
+            McpInstall::Replace,
             &resolved,
         )
         .await
@@ -6118,6 +6208,9 @@ mod tests {
         Handoff,
         Legacy,
         Foreign,
+        /// The recorded owner is stale: the live resident's shared config
+        /// is owned by another still-attached client.
+        Stale,
     }
 
     async fn exercise_resume_mcp_ownership(case: ResumeMcpOwnerCase) {
@@ -6140,11 +6233,15 @@ mod tests {
         );
         let expected_owner = match case {
             ResumeMcpOwnerCase::Handoff => "previous-acp-owner",
-            ResumeMcpOwnerCase::Foreign => "foreign-acp-owner",
-            ResumeMcpOwnerCase::Legacy => "",
+            ResumeMcpOwnerCase::Stale => "stale-owner",
+            // The legacy branch installs under the connection's own owner.
+            ResumeMcpOwnerCase::Foreign | ResumeMcpOwnerCase::Legacy => "foreign-acp-owner",
         };
-        if !expected_owner.is_empty() {
-            crate::acp::session_registry::record_mcp_owner(&sessions_dir, "acp-1", expected_owner);
+        if let Some(recorded_owner) = match case {
+            ResumeMcpOwnerCase::Legacy => None,
+            _ => Some(expected_owner),
+        } {
+            crate::acp::session_registry::record_mcp_owner(&sessions_dir, "acp-1", recorded_owner);
         }
         let mut fake = fake_link();
         let mut initial_state = state(None);
@@ -6273,38 +6370,51 @@ mod tests {
             .await;
         }
 
-        if !matches!(case, ResumeMcpOwnerCase::Legacy) {
-            let replacements = if matches!(case, ResumeMcpOwnerCase::Foreign) {
-                2
-            } else {
-                1
-            };
-            for attempt in 0..replacements {
-                fake.expect(|command| match command {
-                    DaemonCommand::ReplaceAcpMcpServers {
-                        owner_id, servers, ..
-                    } => {
-                        assert_eq!(owner_id, expected_owner);
-                        if matches!(case, ResumeMcpOwnerCase::Foreign) {
-                            assert_eq!(servers.as_array().unwrap().is_empty(), attempt == 1);
-                            Some(DaemonResponse {
-                                id: None,
-                                command: "replace_acp_mcp_servers".to_string(),
-                                success: false,
-                                data: None,
-                                error: Some(
-                                    "ACP MCP configuration is owned by another client".to_string(),
-                                ),
-                                error_info: None,
-                            })
-                        } else {
-                            Some(daemon_response("replace_acp_mcp_servers", None))
-                        }
+        // Legacy adoption and the recorded-owner handoff both install under
+        // adoption semantics (the live resident was proven same-runtime).
+        let replacements = if matches!(case, ResumeMcpOwnerCase::Foreign) {
+            2
+        } else {
+            1
+        };
+        for attempt in 0..replacements {
+            fake.expect(|command| match command {
+                DaemonCommand::ReplaceAcpMcpServers {
+                    owner_id,
+                    lease_id,
+                    adopt,
+                    servers,
+                    ..
+                } => {
+                    assert_eq!(owner_id, expected_owner);
+                    assert_eq!(lease_id.as_deref(), Some(owner_id.as_str()));
+                    // Installs adopt for a proven same-runtime resident;
+                    // clears always ride the legacy fence.
+                    assert_eq!(adopt, !servers.as_array().unwrap().is_empty());
+                    if matches!(case, ResumeMcpOwnerCase::Foreign) {
+                        assert_eq!(servers.as_array().unwrap().is_empty(), attempt == 1);
+                        Some(DaemonResponse {
+                            id: None,
+                            command: "replace_acp_mcp_servers".to_string(),
+                            success: false,
+                            data: None,
+                            error: Some(
+                                "ACP MCP configuration is owned by another client".to_string(),
+                            ),
+                            error_info: None,
+                        })
+                    } else {
+                        // The Stale case emulates the worker's pa-core
+                        // adoption of an equal config owned by another
+                        // still-attached client.
+                        let data = matches!(case, ResumeMcpOwnerCase::Stale)
+                            .then(|| json!({ "adopted": true }));
+                        Some(daemon_response("replace_acp_mcp_servers", data))
                     }
-                    other => panic!("expected MCP replacement, got {other:?}"),
-                })
-                .await;
-            }
+                }
+                other => panic!("expected MCP replacement, got {other:?}"),
+            })
+            .await;
         }
         if matches!(case, ResumeMcpOwnerCase::Foreign) {
             fake.expect(|command| {
@@ -6363,6 +6473,40 @@ mod tests {
     #[tokio::test]
     async fn session_load_preserves_mcp_owner_fence_for_foreign_client() {
         exercise_resume_mcp_ownership(ResumeMcpOwnerCase::Foreign).await;
+    }
+
+    #[tokio::test]
+    async fn session_load_with_stale_registry_owner_adopts_shared_resident_config() {
+        exercise_resume_mcp_ownership(ResumeMcpOwnerCase::Stale).await;
+    }
+
+    #[test]
+    fn cancelled_load_tombstones_stay_bounded_and_expire() {
+        let mut st = state(None);
+        let last = format!("daemon-{}", CANCELLED_LOAD_TOMBSTONE_LIMIT * 4 - 1);
+        for i in 0..(CANCELLED_LOAD_TOMBSTONE_LIMIT * 4) {
+            st.cancel_load_candidate(&format!("daemon-{i}"));
+        }
+        assert_eq!(
+            st.cancelled_load_active_session_ids.len(),
+            CANCELLED_LOAD_TOMBSTONE_LIMIT
+        );
+        assert!(st.load_candidate_cancelled(&last));
+        // The limit evicted the oldest tombstones.
+        assert!(!st.load_candidate_cancelled("daemon-0"));
+        // Expired tombstones no longer fence late binding frames.
+        let expired = std::time::Instant::now()
+            .checked_sub(CANCELLED_LOAD_TOMBSTONE_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        for inserted in st.cancelled_load_active_session_ids.values_mut() {
+            *inserted = expired;
+        }
+        assert!(!st.load_candidate_cancelled(&last));
+        // A successful readmission drops the tombstone.
+        st.cancel_load_candidate("daemon-31");
+        assert!(st.load_candidate_cancelled("daemon-31"));
+        st.admit_load_candidate("daemon-31");
+        assert!(!st.load_candidate_cancelled("daemon-31"));
     }
 
     #[tokio::test]
@@ -6851,6 +6995,7 @@ mod tests {
                     loaded,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx,
@@ -7477,6 +7622,7 @@ mod tests {
                     replacement,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx,
@@ -7755,6 +7901,7 @@ mod tests {
                     replacement,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx,
@@ -7839,6 +7986,7 @@ mod tests {
                     replacement,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx,
@@ -7952,6 +8100,7 @@ mod tests {
                     replacement,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx,
@@ -8038,6 +8187,7 @@ mod tests {
                     replacement2,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx2,
@@ -8142,6 +8292,7 @@ mod tests {
                     replacement3,
                     Some(Vec::new()),
                     None,
+                    McpInstall::Replace,
                     &link,
                     &state,
                     tx3,

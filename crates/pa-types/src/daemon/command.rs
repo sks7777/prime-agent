@@ -843,6 +843,17 @@ pub enum DaemonCommand {
         id: Option<String>,
         active_session_id: String,
         owner_id: String,
+        /// Per-admission client lease. The shared ACP MCP config is torn
+        /// down only after every registered lease is released, so one
+        /// client's close/EOF cannot clear another client's config.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_id: Option<String>,
+        /// Non-owning adoption for a proven same-runtime live resident:
+        /// install only when the shared config is unowned or already owned
+        /// by `owner_id`; attach without modification when an equal config
+        /// is owned by another live client; reject a competing config.
+        #[serde(default)]
+        adopt: bool,
         servers: Value,
         #[serde(flatten)]
         rest: JsonMap,

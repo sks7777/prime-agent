@@ -1,1 +1,2 @@
 - Fixed ACP session resume so restored threads keep their existing session and history instead of silently starting fresh.
+- Fixed concurrent ACP clients fighting over the shared session MCP configuration: a resumed thread with a stale recorded owner now attaches to the proven live resident's config instead of failing with "owned by another client", client connections hold per-admission MCP leases released on close, and MCP teardown waits for the last lease instead of the first close.
