@@ -322,13 +322,25 @@ pub struct McpManager {
 pub struct AcpMcpReplaceOutcome {
     /// The shared config differs from the requested one and was written.
     pub changed: bool,
-    /// The manager holds the servers for the caller's owner after the
-    /// call (installed or already owned).
-    pub owned: bool,
     /// A foreign-owned shared config was adopted as a non-owning
     /// attachment: the config and its owner are untouched, only the
     /// caller's lease was registered.
     pub adopted: bool,
+}
+
+/// Exact equality between the installed ACP config and a requested
+/// replacement map, comparing serialized entries (both maps share the
+/// same name-keyed normalization).
+fn acp_server_maps_equal(
+    current: &HashMap<String, AcpMcpServerConfig>,
+    next: &HashMap<String, AcpMcpServerConfig>,
+) -> bool {
+    current.len() == next.len()
+        && next.iter().all(|(name, config)| {
+            current.get(name).is_some_and(|installed| {
+                serde_json::to_value(installed).ok() == serde_json::to_value(config).ok()
+            })
+        })
 }
 
 impl McpManager {
@@ -541,62 +553,75 @@ impl McpManager {
             .as_deref()
             .is_some_and(|owner| owner != owner_id);
         if foreign {
+            if servers.is_empty() {
+                // A clear never clears a foreign-owned shared config; it
+                // only releases this client's lease.
+                self.release_lease_and_teardown_if_last(owner_id, lease_id);
+                return Ok(AcpMcpReplaceOutcome::default());
+            }
             if adopt_only {
-                if servers.is_empty() {
-                    // A conditional clear never clears a foreign-owned
-                    // shared config; it only releases this client's lease.
-                    self.release_lease_and_teardown_if_last(owner_id, lease_id);
-                    return Ok(AcpMcpReplaceOutcome::default());
-                }
-                let unchanged = self.acp_config_equals(&next);
-                if !unchanged {
+                if !acp_server_maps_equal(&self.acp_servers.lock().unwrap(), &next) {
                     // Competing requested config while the shared config
                     // belongs to another active client.
                     anyhow::bail!("ACP MCP configuration is owned by another client");
                 }
+                // Non-owning adoption: attach to the equal shared config.
                 self.register_lease(lease_id, owner_id);
                 return Ok(AcpMcpReplaceOutcome {
                     adopted: true,
                     ..AcpMcpReplaceOutcome::default()
                 });
             }
-            if servers.is_empty() {
-                // Legacy silent non-owner clear.
-                self.release_lease_and_teardown_if_last(owner_id, lease_id);
-                return Ok(AcpMcpReplaceOutcome::default());
-            }
             anyhow::bail!("ACP MCP configuration is owned by another client");
         }
-        let mut acp_servers = self.acp_servers.lock().unwrap();
-        let unchanged = next.len() == acp_servers.len()
-            && next.iter().all(|(name, config)| {
-                acp_servers.get(name).is_some_and(|current| {
-                    serde_json::to_value(current).ok() == serde_json::to_value(config).ok()
-                })
-            });
-        if !unchanged {
-            *acp_servers = next;
-            *self.acp_owner_id.lock().unwrap() =
-                (!servers.is_empty()).then(|| owner_id.to_string());
-        }
         if servers.is_empty() {
-            self.release_lease(owner_id, lease_id);
-        } else {
-            self.register_lease(lease_id, owner_id);
+            let changed = if lease_id.is_none() {
+                // Legacy leaseless clear (an old daemon build): the caller
+                // owns the config or it is unowned, so tear it down.
+                let mut acp_servers = self.acp_servers.lock().unwrap();
+                let was_installed = !acp_servers.is_empty();
+                *acp_servers = HashMap::new();
+                drop(acp_servers);
+                *self.acp_owner_id.lock().unwrap() = None;
+                was_installed
+            } else {
+                // A leased clear only releases this client's lease; the
+                // last lease release tears the shared config down.
+                self.release_lease_and_teardown_if_last(owner_id, lease_id)
+            };
+            return Ok(AcpMcpReplaceOutcome {
+                changed,
+                adopted: false,
+            });
         }
+        let changed;
+        {
+            let mut acp_servers = self.acp_servers.lock().unwrap();
+            if acp_server_maps_equal(&acp_servers, &next) {
+                changed = false;
+            } else {
+                *acp_servers = next;
+                *self.acp_owner_id.lock().unwrap() = Some(owner_id.to_string());
+                changed = true;
+            }
+        }
+        self.register_lease(lease_id, owner_id);
         Ok(AcpMcpReplaceOutcome {
-            changed: !unchanged,
-            owned: true,
+            changed,
             adopted: false,
         })
     }
 
     /// Release one client connection's ACP lease and tear the shared
-    /// config down when the release emptied the lease registry.
-    fn release_lease_and_teardown_if_last(&self, owner_id: &str, lease_id: Option<&str>) {
+    /// config down when the release emptied the lease registry. Returns
+    /// whether the teardown happened.
+    fn release_lease_and_teardown_if_last(&self, owner_id: &str, lease_id: Option<&str>) -> bool {
         if self.release_lease(owner_id, lease_id) {
             *self.acp_servers.lock().unwrap() = HashMap::new();
             *self.acp_owner_id.lock().unwrap() = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -628,17 +653,6 @@ impl McpManager {
                 .unwrap()
                 .insert(id.to_string(), owner_id.to_string());
         }
-    }
-
-    /// Whether the manager's current ACP config equals `next` exactly.
-    fn acp_config_equals(&self, next: &HashMap<String, AcpMcpServerConfig>) -> bool {
-        let acp_servers = self.acp_servers.lock().unwrap();
-        next.len() == acp_servers.len()
-            && next.iter().all(|(name, config)| {
-                acp_servers.get(name).is_some_and(|current| {
-                    serde_json::to_value(current).ok() == serde_json::to_value(config).ok()
-                })
-            })
     }
 
     /// True when valid credentials exist for the integration (drives enablement).
@@ -1436,7 +1450,6 @@ mod tests {
         let outcome = manager
             .replace_acp_servers_leased(&servers, "client-b", Some("lease-b"), true)
             .unwrap();
-        assert!(outcome.owned);
         assert!(!outcome.adopted);
         assert_eq!(manager.get_acp_servers().len(), 1);
     }
@@ -1452,14 +1465,58 @@ mod tests {
             .replace_acp_servers_leased(&servers, "client-b", Some("lease-b"), true)
             .unwrap();
         assert!(outcome.adopted);
-        assert!(!outcome.owned);
         // The shared config keeps the incumbent owner and servers.
         assert_eq!(manager.get_acp_servers().len(), 1);
-        // A plain clear by the adopted client is silently ignored: the
-        // shared config stays owned by the incumbent.
-        manager.replace_acp_servers(&[], "client-b").unwrap();
+        // A leased clear by the adopted client releases only its lease:
+        // the shared config stays for the owner.
+        manager
+            .replace_acp_servers_leased(&[], "client-b", Some("lease-b"), true)
+            .unwrap();
+        assert_eq!(manager.get_acp_servers().len(), 1);
+        // The owner closing first must not tear the shared config down
+        // while the adopted client's lease is still registered.
+        manager
+            .replace_acp_servers_leased(&servers, "client-b", Some("lease-b2"), true)
+            .unwrap();
+        manager
+            .replace_acp_servers_leased(&[], "client-a", Some("lease-a"), false)
+            .unwrap();
         assert_eq!(manager.get_acp_servers().len(), 1);
         // The last lease release tears the shared config down.
+        manager
+            .replace_acp_servers_leased(&[], "client-b", Some("lease-b2"), true)
+            .unwrap();
+        assert_eq!(manager.get_acp_servers().len(), 0);
+    }
+
+    #[test]
+    fn acp_leaseless_clear_by_the_adopted_client_is_silently_ignored() {
+        let manager = manager_with(None);
+        let servers = vec![acp_server("session-tool")];
+        // A leaseless install (an old daemon build) registers no lease.
+        manager.replace_acp_servers(&servers, "client-a").unwrap();
+        manager
+            .replace_acp_servers_leased(&servers, "client-b", Some("lease-b"), true)
+            .unwrap();
+        manager
+            .replace_acp_servers_leased(&servers, "client-c", Some("lease-c"), true)
+            .unwrap();
+        // A plain leaseless clear by one adopted client releases its
+        // lease; the shared config stays for the remaining clients.
+        manager.replace_acp_servers(&[], "client-b").unwrap();
+        assert_eq!(manager.get_acp_servers().len(), 1);
+        // The legacy leaseless clear by the owner tears the config down.
+        manager.replace_acp_servers(&[], "client-a").unwrap();
+        assert_eq!(manager.get_acp_servers().len(), 0);
+    }
+
+    #[test]
+    fn acp_leased_clear_of_the_last_lease_tears_down_even_for_the_owner() {
+        let manager = manager_with(None);
+        let servers = vec![acp_server("session-tool")];
+        manager
+            .replace_acp_servers_leased(&servers, "client-a", Some("lease-a"), false)
+            .unwrap();
         manager
             .replace_acp_servers_leased(&[], "client-a", Some("lease-a"), false)
             .unwrap();

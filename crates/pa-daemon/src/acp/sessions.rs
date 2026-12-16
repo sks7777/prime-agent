@@ -163,7 +163,7 @@ pub(super) async fn handle_session_load(
     } else {
         let timeout_ms = super::daemon::REQUEST_TIMEOUT.as_millis();
         trace_load(&id, &session_id, "timeout_cleanup");
-        let (candidate, candidate_owner, candidate_has_mcp) = {
+        let (candidate, candidate_owner, candidate_lease, candidate_has_mcp) = {
             let mut guard = state.lock().await;
             let candidate = guard
                 .pending_load_active_session_id
@@ -179,7 +179,12 @@ pub(super) async fn handle_session_load(
                         .then(|| guard.binding.active_session_id.clone())
                 });
             let candidate_owner = guard.pending_load_mcp_owner_id.clone().unwrap_or_default();
-            let candidate_has_mcp = !guard.mcp_server_names.is_empty();
+            let candidate_lease = guard.pending_load_mcp_lease_id.clone().unwrap_or_default();
+            // An adopted configuration records no names but holds a lease
+            // the rollback must release. Only an adoption-holding candidate
+            // can have a worker lease without recorded names.
+            let candidate_has_mcp = !guard.mcp_server_names.is_empty()
+                || (guard.pending_load_mcp_adopt && guard.pending_load_mcp_lease_id.is_some());
             if let Some(candidate) = candidate
                 .as_ref()
                 .filter(|candidate| candidate.as_str() != previous_binding.active_session_id)
@@ -189,7 +194,12 @@ pub(super) async fn handle_session_load(
             guard.session = None;
             guard.binding = previous_binding.clone();
             guard.pending_load_active_session_id.clone_from(&candidate);
-            (candidate, candidate_owner, candidate_has_mcp)
+            (
+                candidate,
+                candidate_owner,
+                candidate_lease,
+                candidate_has_mcp,
+            )
         };
         if let Some(candidate) = candidate {
             if candidate != previous_binding.active_session_id
@@ -201,6 +211,7 @@ pub(super) async fn handle_session_load(
                     link,
                     &candidate,
                     &candidate_owner,
+                    &candidate_lease,
                     super::daemon::McpInstall::Replace,
                     &[],
                 )
@@ -211,6 +222,8 @@ pub(super) async fn handle_session_load(
             let mut guard = state.lock().await;
             guard.pending_load_active_session_id = None;
             guard.pending_load_mcp_owner_id = None;
+            guard.pending_load_mcp_lease_id = None;
+            guard.pending_load_mcp_adopt = false;
         }
         let mut guard = state.lock().await;
         guard.session_new_in_flight = false;
@@ -518,11 +531,14 @@ pub(super) async fn open_saved_session(
         cwd: PathBuf::from(summary_str(&summary, "cwd")),
         client_owned: false,
         mcp_owner_id,
+        mcp_lease_id: uuid::Uuid::new_v4().to_string(),
     };
     {
         let mut guard = state.lock().await;
         guard.pending_load_active_session_id = Some(loaded.active_session_id.clone());
         guard.pending_load_mcp_owner_id = Some(loaded.mcp_owner_id.clone());
+        guard.pending_load_mcp_lease_id = Some(loaded.mcp_lease_id.clone());
+        guard.pending_load_mcp_adopt = install == super::daemon::McpInstall::Adopt;
     }
     trace_load(id, session_id, "attach");
     if let Err(error) = attach_daemon_session(link, &loaded.active_session_id).await {
@@ -573,6 +589,9 @@ pub(super) async fn cleanup_failed_pending_load(
             {
                 guard.pending_load_active_session_id = None;
                 guard.pending_load_mcp_owner_id = None;
+                guard.pending_load_mcp_lease_id = None;
+                guard.pending_load_mcp_adopt = false;
+                guard.pending_load_mcp_adopt = false;
                 return None;
             }
             // Keep `pending_load_active_session_id` tracked across `detach`
@@ -593,6 +612,8 @@ pub(super) async fn cleanup_failed_pending_load(
         if unchanged {
             guard.pending_load_active_session_id = None;
             guard.pending_load_mcp_owner_id = None;
+            guard.pending_load_mcp_lease_id = None;
+            guard.pending_load_mcp_adopt = false;
             return;
         }
     }

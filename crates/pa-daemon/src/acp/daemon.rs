@@ -59,6 +59,12 @@ const CANCELLED_LOAD_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::f
 /// beyond the limit evicts the oldest tombstone.
 const CANCELLED_LOAD_TOMBSTONE_LIMIT: usize = 8;
 
+/// The one freshness predicate for load tombstones: every pruning and
+/// fencing site shares it.
+fn load_tombstone_expired(inserted: &std::time::Instant) -> bool {
+    inserted.elapsed() >= CANCELLED_LOAD_TOMBSTONE_TTL
+}
+
 /// One frame the link's reader classified, in wire order.
 enum ReadFrame {
     Response(DaemonResponse),
@@ -353,8 +359,12 @@ pub(crate) struct DaemonBinding {
     /// session ends with the connection.
     pub(crate) client_owned: bool,
     /// The connection's owner of the ACP MCP configuration it installs;
-    /// also the lease identity the worker registers for the connection.
+    /// reused from the recorded registry owner on a handoff load.
     pub(crate) mcp_owner_id: String,
+    /// The per-admission MCP lease identity the worker registers for this
+    /// connection; released on close, EOF, or the next admission, so one
+    /// client's disconnect cannot clear another client's configuration.
+    pub(crate) mcp_lease_id: String,
 }
 
 /// The hosted daemon session: the ACP identity, the daemon routing id,
@@ -414,6 +424,24 @@ pub(crate) enum McpInstall {
     Adopt,
 }
 
+impl DaemonBinding {
+    /// The MCP identity this connection installs and releases servers
+    /// under: the owner (fence and registry identity) and its lease.
+    pub(crate) fn mcp_wire(&self) -> McpWire {
+        McpWire {
+            owner_id: self.mcp_owner_id.clone(),
+            lease_id: self.mcp_lease_id.clone(),
+        }
+    }
+}
+
+/// The owner and lease pair one ACP connection uses on the MCP wire.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct McpWire {
+    pub(crate) owner_id: String,
+    pub(crate) lease_id: String,
+}
+
 /// The ACP transport state: one hosted session at most.
 #[derive(Default)]
 pub(crate) struct DaemonAcpState {
@@ -427,6 +455,14 @@ pub(crate) struct DaemonAcpState {
     /// Candidate's MCP owner, retained until admission completes so timeout
     /// rollback can clear only that candidate's installed configuration.
     pub(crate) pending_load_mcp_owner_id: Option<String>,
+    /// Candidate's MCP lease, retained with the owner so the timeout
+    /// rollback releases exactly that candidate's lease even for an
+    /// adopted (never-installed) configuration.
+    pub(crate) pending_load_mcp_lease_id: Option<String>,
+    /// Whether the candidate's admission installs under adoption
+    /// semantics: only such a candidate can hold a worker lease without
+    /// recorded server names.
+    pub(crate) pending_load_mcp_adopt: bool,
     /// Distinct candidates canceled by a load deadline. Late binding frames
     /// stay fenced only while the tombstone is fresh (the candidate's load
     /// was pending or recently canceled), so abandoned candidates from an
@@ -440,6 +476,11 @@ pub(crate) struct DaemonAcpState {
     pub(crate) closed_input_pause_id: Option<String>,
     pub(crate) closed_input_pause_key: Option<String>,
     pub(crate) mcp_server_names: Vec<String>,
+    /// Whether this connection holds a live MCP lease on the worker (an
+    /// installed or adopted configuration). Tracked apart from
+    /// `mcp_server_names` because an adopted shared config records no
+    /// names yet must still be released.
+    pub(crate) mcp_lease_active: bool,
     /// Set when a graceful `session_closed{shutdown}` arrived: the ACP
     /// connection rides out the shutdown and re-attaches on the
     /// replacement daemon (PRIME-55).
@@ -450,7 +491,7 @@ impl DaemonAcpState {
     /// Fence a timed-out load candidate's late binding frames.
     pub(crate) fn cancel_load_candidate(&mut self, active_session_id: &str) {
         self.cancelled_load_active_session_ids
-            .retain(|_, inserted| inserted.elapsed() < CANCELLED_LOAD_TOMBSTONE_TTL);
+            .retain(|_, inserted| !load_tombstone_expired(inserted));
         while self.cancelled_load_active_session_ids.len() >= CANCELLED_LOAD_TOMBSTONE_LIMIT {
             let Some(oldest) = self
                 .cancelled_load_active_session_ids
@@ -470,13 +511,19 @@ impl DaemonAcpState {
     pub(crate) fn load_candidate_cancelled(&self, active_session_id: &str) -> bool {
         self.cancelled_load_active_session_ids
             .get(active_session_id)
-            .is_some_and(|inserted| inserted.elapsed() < CANCELLED_LOAD_TOMBSTONE_TTL)
+            .is_some_and(|inserted| !load_tombstone_expired(inserted))
     }
 
     /// A retry admitted the candidate; drop its tombstone.
     pub(crate) fn admit_load_candidate(&mut self, active_session_id: &str) {
         self.cancelled_load_active_session_ids
             .remove(active_session_id);
+    }
+
+    /// Whether this connection holds a live MCP lease (an installed or
+    /// adopted configuration) that a rebind or fork must release first.
+    pub(crate) fn mcp_lease_held(&self) -> bool {
+        self.mcp_lease_active || !self.mcp_server_names.is_empty()
     }
 }
 
@@ -659,9 +706,9 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                 let link = Arc::clone(&link);
                 let state = Arc::clone(&state);
                 let options_tx = tx.clone();
-                let owner_id = state.lock().await.binding.mcp_owner_id.clone();
+                let mcp_wire = state.lock().await.binding.mcp_wire();
                 tokio::spawn(async move {
-                    handle_session_close(id, params, &link, &state, options_tx, done, owner_id)
+                    handle_session_close(id, params, &link, &state, options_tx, done, mcp_wire)
                         .await;
                 });
             }
@@ -978,6 +1025,7 @@ async fn bind_daemon_session(
         cwd: options.actual_cwd.clone(),
         client_owned,
         mcp_owner_id: uuid::Uuid::new_v4().to_string(),
+        mcp_lease_id: uuid::Uuid::new_v4().to_string(),
     };
     state.lock().await.binding = binding.clone();
     if let Err(error) = attach_daemon_session(link, &binding.active_session_id).await {
@@ -1670,10 +1718,15 @@ pub(crate) async fn admit_session(
     };
     // The pending clear targets the bound session, which the earlier
     // servers were installed on.
-    if !state.lock().await.mcp_server_names.is_empty() {
-        if let Err(error) =
-            clear_connection_servers(link, &bound.active_session_id, &bound.mcp_owner_id, state)
-                .await
+    if state.lock().await.mcp_lease_held() {
+        if let Err(error) = clear_connection_servers(
+            link,
+            &bound.active_session_id,
+            &bound.mcp_owner_id,
+            &bound.mcp_lease_id,
+            state,
+        )
+        .await
         {
             let error_response = super::internal_error(&id, &error.to_string());
             fail_admission(link, state, attached, &tx, error_response).await;
@@ -1739,16 +1792,15 @@ pub(crate) async fn admit_session(
         steering: Arc::default(),
         mirror_rebind_attempted: false,
     };
-    // The ACP MCP servers ride the wire command, not a local manager. An
-    // adopted shared config keeps the incumbent's servers, so this
-    // connection records no names and never clears them.
-    if !(resolved.is_empty() && state.lock().await.mcp_server_names.is_empty()) {
+    // The ACP MCP servers ride the wire command, not a local manager.
+    if !resolved.is_empty() {
         // A failed response does not prove the worker rejected this list.
         // Keep the names until a clear is acknowledged, even if the
         // best-effort clear below also loses its acknowledgement. An
-        // adopted config is never owned by this connection, so it records
-        // no names.
-        if !resolved.is_empty() && install == McpInstall::Replace {
+        // adopted attachment records no names: this connection never owns
+        // the shared config (an adopt-installed one learns that only from
+        // the response, so its names land after the acknowledgement).
+        if install == McpInstall::Replace {
             state.lock().await.mcp_server_names = resolved
                 .iter()
                 .map(pa_core::mcp::AcpMcpServerConfig::name)
@@ -1757,27 +1809,45 @@ pub(crate) async fn admit_session(
         }
         let mcp_target_session_id =
             admission_target_session_id(state, &binding, attached.is_some()).await;
-        if let Err(error) = replace_connection_servers(
+        match replace_connection_servers(
             link,
             &mcp_target_session_id,
             &binding.mcp_owner_id,
+            &binding.mcp_lease_id,
             install,
             &resolved,
         )
         .await
         {
-            // The worker may have applied the list before this failed (a
-            // lost acknowledgement); the clear is best-effort, like TS.
-            let clear_target =
-                admission_target_session_id(state, &binding, attached.is_some()).await;
-            let _ =
-                clear_connection_servers(link, &clear_target, &binding.mcp_owner_id, state).await;
-            let error_response = super::internal_error(&id, &error.to_string());
-            fail_admission(link, state, attached, &tx, error_response).await;
-            return;
-        }
-        if resolved.is_empty() {
-            state.lock().await.mcp_server_names.clear();
+            Ok(adopted) => {
+                let mut guard = state.lock().await;
+                guard.mcp_lease_active = true;
+                if !adopted && install == McpInstall::Adopt {
+                    guard.mcp_server_names = resolved
+                        .iter()
+                        .map(pa_core::mcp::AcpMcpServerConfig::name)
+                        .map(str::to_string)
+                        .collect();
+                }
+            }
+            Err(error) => {
+                // The worker may have applied the list before this failed
+                // (a lost acknowledgement); the clear is best-effort, like
+                // TS.
+                let clear_target =
+                    admission_target_session_id(state, &binding, attached.is_some()).await;
+                let _ = clear_connection_servers(
+                    link,
+                    &clear_target,
+                    &binding.mcp_owner_id,
+                    &binding.mcp_lease_id,
+                    state,
+                )
+                .await;
+                let error_response = super::internal_error(&id, &error.to_string());
+                fail_admission(link, state, attached, &tx, error_response).await;
+                return;
+            }
         }
     }
 
@@ -1841,8 +1911,14 @@ pub(crate) async fn admit_session(
         Ok(children) => children,
         Err(error) => {
             let clear_target = active_daemon_session_id(state, &binding).await;
-            let _ =
-                clear_connection_servers(link, &clear_target, &binding.mcp_owner_id, state).await;
+            let _ = clear_connection_servers(
+                link,
+                &clear_target,
+                &binding.mcp_owner_id,
+                &binding.mcp_lease_id,
+                state,
+            )
+            .await;
             {
                 let mut guard = state.lock().await;
                 let latest = guard
@@ -1931,6 +2007,8 @@ pub(crate) async fn admit_session(
         }
         guard.admit_load_candidate(&rebound.active_session_id);
         guard.pending_load_mcp_owner_id = None;
+        guard.pending_load_mcp_lease_id = None;
+        guard.pending_load_mcp_adopt = false;
         guard.binding = rebound;
     }
     {
@@ -2112,6 +2190,7 @@ pub(super) async fn replace_connection_servers(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     owner_id: &str,
+    lease_id: &str,
     install: McpInstall,
     resolved: &[pa_core::mcp::AcpMcpServerConfig],
 ) -> anyhow::Result<bool> {
@@ -2120,7 +2199,7 @@ pub(super) async fn replace_connection_servers(
             id: None,
             active_session_id: daemon_session_id.to_string(),
             owner_id: owner_id.to_string(),
-            lease_id: Some(owner_id.to_string()),
+            lease_id: Some(lease_id.to_string()),
             adopt: install == McpInstall::Adopt,
             servers: serde_json::to_value(resolved)?,
             rest: Map::default(),
@@ -2144,10 +2223,24 @@ async fn clear_connection_servers(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     owner_id: &str,
+    lease_id: &str,
     state: &Arc<Mutex<DaemonAcpState>>,
 ) -> anyhow::Result<()> {
-    replace_connection_servers(link, daemon_session_id, owner_id, McpInstall::Replace, &[]).await?;
-    state.lock().await.mcp_server_names.clear();
+    replace_connection_servers(
+        link,
+        daemon_session_id,
+        owner_id,
+        lease_id,
+        McpInstall::Replace,
+        &[],
+    )
+    .await?;
+    let mut guard = state.lock().await;
+    guard.mcp_server_names.clear();
+    // The acknowledged clear released this connection's lease (and tore a
+    // shared config down when it was the last one), so the connection no
+    // longer holds one.
+    guard.mcp_lease_active = false;
     Ok(())
 }
 
@@ -3201,7 +3294,7 @@ async fn handle_session_close(
     state: &Arc<Mutex<DaemonAcpState>>,
     tx: producer::FrameSink,
     close_done: tokio::sync::watch::Sender<bool>,
-    owner_id: String,
+    mcp_wire: McpWire,
 ) {
     let session_id = params
         .get("sessionId")
@@ -3262,10 +3355,15 @@ async fn handle_session_close(
                     let _ = config.queue.lock().await;
                     producer.close().await;
                     let semantic_meta = fetch_semantic_edges_meta(link, &daemon_session_id).await;
-                    if !owner_id.is_empty() {
-                        if let Err(error) =
-                            clear_connection_servers(link, &daemon_session_id, &owner_id, state)
-                                .await
+                    if !mcp_wire.owner_id.is_empty() {
+                        if let Err(error) = clear_connection_servers(
+                            link,
+                            &daemon_session_id,
+                            &mcp_wire.owner_id,
+                            &mcp_wire.lease_id,
+                            state,
+                        )
+                        .await
                         {
                             eprintln!(
                                 "acp.session_close acp_session_id={acp_session_id} stage=mcp_clear_failed error={error:#}"
@@ -3357,11 +3455,12 @@ async fn handle_session_fork(
         guard.session_new_in_flight = true;
     }
     let params = types::ForkSessionParams::parse(&params);
-    if !state.lock().await.mcp_server_names.is_empty() {
+    if state.lock().await.mcp_lease_held() {
         if let Err(error) = clear_connection_servers(
             link,
             &binding.active_session_id,
             &binding.mcp_owner_id,
+            &binding.mcp_lease_id,
             state,
         )
         .await
@@ -3578,6 +3677,7 @@ async fn handle_session_fork(
             link,
             &binding.active_session_id,
             &binding.mcp_owner_id,
+            &binding.mcp_lease_id,
             McpInstall::Replace,
             &resolved,
         )
@@ -3587,6 +3687,7 @@ async fn handle_session_fork(
                 link,
                 &binding.active_session_id,
                 &binding.mcp_owner_id,
+                &binding.mcp_lease_id,
                 state,
             )
             .await;
@@ -3596,6 +3697,8 @@ async fn handle_session_fork(
         }
         if resolved.is_empty() {
             state.lock().await.mcp_server_names.clear();
+        } else {
+            state.lock().await.mcp_lease_active = true;
         }
     }
     let result = json!({
@@ -3624,6 +3727,7 @@ async fn handle_session_fork(
                 link,
                 &binding.active_session_id,
                 &binding.mcp_owner_id,
+                &binding.mcp_lease_id,
                 state,
             )
             .await;
@@ -3739,7 +3843,14 @@ async fn teardown(
     if let Some(pause_id) = closed_pause {
         let _ = release_session_input_pause(link, &daemon_session_id, &pause_id).await;
     }
-    let _ = clear_connection_servers(link, &daemon_session_id, &binding.mcp_owner_id, state).await;
+    let _ = clear_connection_servers(
+        link,
+        &daemon_session_id,
+        &binding.mcp_owner_id,
+        &binding.mcp_lease_id,
+        state,
+    )
+    .await;
     // The owned worker stops before the config queue drains: a stalled
     // config operation holding the queue on a wire request fails fast.
     if binding.client_owned {
@@ -3925,6 +4036,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp"),
                 client_owned: false,
                 mcp_owner_id: "owner-1".to_string(),
+                mcp_lease_id: uuid::Uuid::new_v4().to_string(),
             },
             ..DaemonAcpState::default()
         }));
@@ -4032,6 +4144,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4120,6 +4233,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4273,6 +4387,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4411,6 +4526,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4545,6 +4661,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4713,6 +4830,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4873,6 +4991,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -4961,6 +5080,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(initial_state));
         let (tx, mut responses) = mpsc::unbounded_channel();
@@ -5241,6 +5361,7 @@ mod tests {
             cwd: PathBuf::new(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let options = DaemonAcpOptions {
             socket_path: PathBuf::new(),
@@ -6006,6 +6127,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(initial_state));
         let (tx, mut responses) = mpsc::unbounded_channel();
@@ -6251,6 +6373,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             client_owned: false,
             mcp_owner_id: "foreign-acp-owner".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(initial_state));
         let (tx, mut responses) = mpsc::unbounded_channel();
@@ -6387,7 +6510,11 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(owner_id, expected_owner);
-                    assert_eq!(lease_id.as_deref(), Some(owner_id.as_str()));
+                    // Every admission carries its own lease, distinct from
+                    // the (possibly reused) owner identity.
+                    assert!(lease_id
+                        .as_deref()
+                        .is_some_and(|lease| !lease.is_empty() && lease != owner_id));
                     // Installs adopt for a proven same-runtime resident;
                     // clears always ride the legacy fence.
                     assert_eq!(adopt, !servers.as_array().unwrap().is_empty());
@@ -6704,6 +6831,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -6972,6 +7100,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -6984,6 +7113,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let task = tokio::spawn({
             let link = Arc::clone(&fake.link);
@@ -7282,6 +7412,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -7422,6 +7553,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state1 = Arc::new(Mutex::new(st1));
         let mut fake1 = fake_link();
@@ -7512,6 +7644,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state2 = Arc::new(Mutex::new(st2));
         let mut fake2 = fake_link();
@@ -7599,6 +7732,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -7609,6 +7743,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
 
         let task = tokio::spawn({
@@ -7720,6 +7855,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state_arc = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -7875,6 +8011,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         st.mcp_server_names = vec!["srv-1".to_string()];
         st.pending_load_active_session_id = Some("daemon-new".to_string());
@@ -7889,6 +8026,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let task = tokio::spawn({
             let link = Arc::clone(&fake.link);
@@ -7963,6 +8101,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -7973,6 +8112,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
 
         let task = tokio::spawn({
@@ -8078,6 +8218,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state_arc = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
@@ -8088,6 +8229,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let task = tokio::spawn({
             let link = Arc::clone(&fake.link);
@@ -8165,6 +8307,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state2 = Arc::new(Mutex::new(st2));
         let mut fake2 = fake_link();
@@ -8175,6 +8318,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let task2 = tokio::spawn({
             let link = Arc::clone(&fake2.link);
@@ -8270,6 +8414,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: true,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let state3 = Arc::new(Mutex::new(st3));
         let mut fake3 = fake_link();
@@ -8280,6 +8425,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             client_owned: false,
             mcp_owner_id: "owner-1".to_string(),
+            mcp_lease_id: uuid::Uuid::new_v4().to_string(),
         };
         let task3 = tokio::spawn({
             let link = Arc::clone(&fake3.link);
