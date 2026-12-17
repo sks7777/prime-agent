@@ -109,6 +109,7 @@ pub struct ResolvedCompat {
     pub cache_control_format: Option<crate::types::CacheControlFormat>,
     pub send_session_affinity_headers: bool,
     pub supports_long_cache_retention: bool,
+    pub requires_digest_in_system_prompt: bool,
     pub zai_tool_stream: bool,
     pub open_router_routing: Option<crate::types::OpenRouterRouting>,
     pub vercel_gateway_routing: Option<pa_types::ai::VercelGatewayRouting>,
@@ -190,6 +191,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
         cache_control_format,
         send_session_affinity_headers: false,
         supports_long_cache_retention: !(is_cloudflare_workers_ai || is_cloudflare_ai_gateway),
+        requires_digest_in_system_prompt: false,
     }
 }
 
@@ -249,6 +251,9 @@ pub fn get_compat(model: &Model) -> ResolvedCompat {
         supports_long_cache_retention: compat
             .supports_long_cache_retention
             .unwrap_or(detected.supports_long_cache_retention),
+        requires_digest_in_system_prompt: compat
+            .requires_digest_in_system_prompt
+            .unwrap_or(detected.requires_digest_in_system_prompt),
     }
 }
 

@@ -19,10 +19,29 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
     use crate::types::Message;
     let mut params: Vec<Value> = Vec::new();
 
-    let transformed =
+    let mut transformed =
         transform_messages_with_normalizer(&context.messages, model, &|id, model, _| {
             Some(normalize_tool_call_id(id, model))
         });
+
+    // When the model requires the harness digest in the system/developer
+    // prompt (some reasoning models stop without tool calls when the digest
+    // is a separate user message), extract digest user messages and append
+    // their text to the system prompt instead.
+    let mut digest_text = String::new();
+    if compat.requires_digest_in_system_prompt {
+        transformed.retain(|msg| {
+            if let Message::User(user) = msg {
+                let text = user.content.text();
+                if text.starts_with("[harness-digest]") {
+                    digest_text.push_str("\n\n");
+                    digest_text.push_str(&text);
+                    return false;
+                }
+            }
+            true
+        });
+    }
 
     if let Some(system_prompt) = &context.system_prompt {
         let use_developer_role = model.reasoning && compat.supports_developer_role;
@@ -31,9 +50,24 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
         } else {
             "system"
         };
+        let mut system_body = sanitize_surrogates(system_prompt);
+        if !digest_text.is_empty() {
+            system_body.push_str(&digest_text);
+        }
         params.push(json!({
             "role": role,
-            "content": sanitize_surrogates(system_prompt),
+            "content": system_body,
+        }));
+    } else if !digest_text.is_empty() {
+        let use_developer_role = model.reasoning && compat.supports_developer_role;
+        let role = if use_developer_role {
+            "developer"
+        } else {
+            "system"
+        };
+        params.push(json!({
+            "role": role,
+            "content": digest_text.trim_start(),
         }));
     }
 
@@ -581,7 +615,9 @@ pub(crate) fn map_stop_reason(reason: &str) -> (StopReason, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::openai_completions::get_compat;
     use crate::types::{ModelCost, ModelInput};
+    use pa_types::ai::UserMessage;
     use pa_types::JsNumber;
 
     fn model(provider: &str, input: f64, output: f64) -> Model {
@@ -922,5 +958,87 @@ mod tests {
             },
             ..model("openrouter", 0.0, 0.0)
         }
+    }
+
+    #[test]
+    fn digest_merged_into_system_prompt_when_flag_set() {
+        let mut m = model("omnirouter", 0.0, 0.0);
+        m.reasoning = true;
+        let compat = ResolvedCompat {
+            supports_developer_role: true,
+            requires_digest_in_system_prompt: true,
+            ..get_compat(&m)
+        };
+        let context = Context {
+            system_prompt: Some("You are a coding agent.".into()),
+            messages: vec![
+                crate::types::Message::User(UserMessage {
+                    content: UserMessageContent::Text(
+                        "[harness-digest]
+
+<harness_state>memories</harness_state>"
+                            .into(),
+                    ),
+                    timestamp: 0,
+                    rest: Map::default(),
+                }),
+                crate::types::Message::User(UserMessage {
+                    content: UserMessageContent::Text("List all Python files.".into()),
+                    timestamp: 0,
+                    rest: Map::default(),
+                }),
+            ],
+            tools: None,
+        };
+        let params = convert_messages(&m, &context, &compat);
+        // System/developer message carries the digest text.
+        let dev = &params[0];
+        assert_eq!(dev["role"], "developer");
+        assert!(dev["content"]
+            .as_str()
+            .unwrap()
+            .contains("[harness-digest]"));
+        assert!(dev["content"]
+            .as_str()
+            .unwrap()
+            .contains("You are a coding agent."));
+        // No separate user message for the digest.
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[1]["role"], "user");
+        assert_eq!(params[1]["content"], "List all Python files.");
+    }
+
+    #[test]
+    fn digest_kept_as_user_message_without_flag() {
+        let m = model("omnirouter", 0.0, 0.0);
+        let compat = get_compat(&m);
+        assert!(!compat.requires_digest_in_system_prompt);
+        let context = Context {
+            system_prompt: Some("You are a coding agent.".into()),
+            messages: vec![crate::types::Message::User(UserMessage {
+                content: UserMessageContent::Text(
+                    "[harness-digest]
+
+<harness_state>memories</harness_state>"
+                        .into(),
+                ),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let params = convert_messages(&m, &context, &compat);
+        // System prompt is separate from digest.
+        assert_eq!(params[0]["role"], "system");
+        assert!(!params[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[harness-digest]"));
+        // Digest appears as a separate user message.
+        assert_eq!(params[1]["role"], "user");
+        assert!(params[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[harness-digest]"));
     }
 }
