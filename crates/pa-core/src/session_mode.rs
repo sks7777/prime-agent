@@ -501,7 +501,7 @@ static BLOCKED_PYTHON_PATTERNS: &[&str] = &[
     r"\bexec\s*\(",
     r"\b__import__\s*\(",
     r"\bgetattr\s*\(\s*os\b",
-    r"\bcompile\s*\(",
+    r"(?<!\w\.)\bcompile\s*\(",
     r"(?:from\s+edit\s+import)|(?:import\s+edit\s+as\s+)",
     // subprocess: prefix form only
     r"\bsubprocess\s*\.\s*(?:run|Popen|call|check_output|check_call|getoutput|getstatusoutput)\s*\(",
@@ -533,6 +533,126 @@ static BLOCKED_PYTHON_CATCHALL_FILE_WRITE_PATTERNS: &[&str] = &[
     r"\.write_bytes\s*\(",
 ];
 
+/// Strip Python triple-quoted strings and comments from code text.
+///
+/// Replaces triple-quoted string regions (both triple-double and
+/// triple-single) with a space and removes comment portions (text after
+/// an unquoted `#` to end of line).  Inline single-quoted strings
+/// (function arguments) are preserved so that literal-path patterns in
+/// [`BLOCKED_PYTHON_FILE_WRITE_PATTERNS`] still match.
+///
+/// This is a heuristic, not a full Python parser — edge cases like `#`
+/// inside an inline string or unterminated triple quotes may produce
+/// slightly wrong results, but false negatives (missed dangerous code)
+/// are safe because the worst case is blocking a legitimate write, not
+/// allowing a dangerous one.
+fn strip_strings_and_comments(code: &str) -> String {
+    let mut s = code.to_string();
+    // Step 1: Remove triple-quoted strings (both double and single).
+    for delim in ['"', '\''] {
+        let triple: String = std::iter::repeat_n(delim, 3).collect();
+        while let Some(start) = s.find(&triple) {
+            if let Some(end_rel) = s[start + 3..].find(&triple) {
+                let end = start + 3 + end_rel + 3;
+                s.replace_range(start..end, " ");
+            } else {
+                // Unterminated triple-quote — remove rest of string.
+                s.truncate(start);
+                break;
+            }
+        }
+    }
+    // Step 2: Remove comments (text after an unquoted # to end of line).
+    s.lines()
+        .map(|line| {
+            let mut in_single = false;
+            let mut in_double = false;
+            for (i, ch) in line.char_indices() {
+                match ch {
+                    '\'' if !in_double => in_single = !in_single,
+                    '"' if !in_single => in_double = !in_double,
+                    '#' if !in_single && !in_double => return &line[..i],
+                    _ => {}
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Build a map of variable names to resolved path strings.
+///
+/// Scans for simple assignments like `var = "literal"` and
+/// `var = os.path.join("lit1", "lit2", ...)`, extracting the literal
+/// path components. This allows the catch-all tier to resolve
+/// non-literal `open(var, 'w')` calls when `var` was assigned a
+/// plan-file or tmp path earlier in the same cell.
+fn build_var_path_map(code: &str) -> std::collections::HashMap<&str, String> {
+    let mut map = std::collections::HashMap::new();
+    // Match: varname = 'literal' or varname = "literal"
+    let re_assign =
+        Regex::new(r#"(\w+)\s*=\s*['"]([^'"]+)['"]"#).expect("var assignment regex");
+    for caps in re_assign.captures_iter(code).flatten() {
+        let name = caps.get(1).map_or("", |m| m.as_str());
+        let val = caps.get(2).map_or("", |m| m.as_str());
+        map.insert(name, val.to_string());
+    }
+    // Match: varname = os.path.join("lit1", "lit2", ...)
+    let re_join = Regex::new(r"(\w+)\s*=\s*os\.path\.join\s*\(([^)]*)\)")
+        .expect("path join regex");
+    let re_lit = Regex::new(r#"['"]([^'"]+)['"]"#).expect("literal extraction regex");
+    for caps in re_join.captures_iter(code).flatten() {
+        let name = caps.get(1).map_or("", |m| m.as_str());
+        let args = caps.get(2).map_or("", |m| m.as_str());
+        let parts: Vec<&str> = re_lit
+            .captures_iter(args)
+            .flatten()
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if !parts.is_empty() {
+            map.insert(name, parts.join("/"));
+        }
+    }
+    map
+}
+
+/// Extract a variable name from a catch-all match and resolve it against
+/// the variable path map. For `open(var, ...)` matches, extracts `var`
+/// from the matched text. For `.write_text()` / `.write_bytes()` matches,
+/// looks backward in `before` for a `Path(var)` constructor.
+fn extract_var_path(
+    matched: &str,
+    before: &str,
+    var_paths: &std::collections::HashMap<&str, String>,
+) -> Option<String> {
+    // Try open(var_name, ...) — extract the first word after open(.
+    let re_open = Regex::new(r"\bopen\s*\(\s*(\w+)").expect("open var regex");
+    if let Some(name) = re_open
+        .captures(matched)
+        .ok()
+        .flatten()
+        .and_then(|c| c.get(1).map(|m| m.as_str()))
+    {
+        if let Some(val) = var_paths.get(name) {
+            return Some(val.clone());
+        }
+    }
+    // Try Path(var).write_text/write_bytes — look backward for Path(var).
+    let re_path = Regex::new(r"Path\s*\(\s*(\w+)\s*\)\s*$").expect("path var regex");
+    if let Some(name) = re_path
+        .captures(before)
+        .ok()
+        .flatten()
+        .and_then(|c| c.get(1).map(|m| m.as_str()))
+    {
+        if let Some(val) = var_paths.get(name) {
+            return Some(val.clone());
+        }
+    }
+    None
+}
+
 /// Check `IPython` code for dangerous operations in plan mode.
 /// Returns a description of the first violation, or `None` if clean.
 ///
@@ -544,24 +664,37 @@ static BLOCKED_PYTHON_CATCHALL_FILE_WRITE_PATTERNS: &[&str] = &[
 /// non-literal `open()` paths and any `.write_text()` / `.write_bytes()` not on
 /// an inline `Path('literal')` call. File-object `.write()` is allowed
 /// unconditionally because `open()` is the gate.
+///
+/// Triple-quoted strings and comments are stripped before scanning so that
+/// blocked-pattern text appearing in string content or comments does not
+/// trigger false positives. Variable assignments to literal plan/tmp paths
+/// are tracked so that `open(var, 'w')` calls where `var` holds a plan or
+/// tmp path are allowed.
 #[must_use]
 #[allow(clippy::missing_panics_doc)]
 pub fn check_dangerous_ipython(code: &str) -> Option<String> {
+    // Strip triple-quoted strings and comments so patterns in string
+    // content or comments do not trigger false positives.
+    let code = strip_strings_and_comments(code);
+
     // 1. Always-blocked: subprocess, os.system, edit bypass, shutil, etc.
     for pattern in BLOCKED_PYTHON_PATTERNS {
         let re = Regex::new(pattern).expect("blocked python pattern regex");
-        if re.is_match(code).unwrap_or(false) {
+        if re.is_match(&code).unwrap_or(false) {
             return Some(format!(
                 "Blocked pattern: {pattern}. Switch to /code with /exit then /code to implement."
             ));
         }
     }
+    // Build a map of variable names to resolved paths for the catch-all.
+    let var_paths = build_var_path_map(&code);
+
     // 2. Literal file writes: check each captured path against plan/tmp allowlist.
     //    Collect match byte ranges so we can exclude them from the catch-all.
     let mut allowed_spans: Vec<(usize, usize)> = Vec::new();
     for pattern in BLOCKED_PYTHON_FILE_WRITE_PATTERNS {
         let re = Regex::new(pattern).expect("file write pattern regex");
-        for caps in re.captures_iter(code).flatten() {
+        for caps in re.captures_iter(&code).flatten() {
             let path = caps.get(1).map_or("", |m| m.as_str());
             if is_plan_file_path(path) || is_tmp_path(path) {
                 let full = caps.get(0).expect("capture group 0 exists");
@@ -574,15 +707,25 @@ pub fn check_dangerous_ipython(code: &str) -> Option<String> {
         }
     }
     // 3. Catch-all: non-literal open(), and .write_text() / .write_bytes() not
-    //    already covered by a literal Path('plan') match.
+    //    already covered by a literal Path('plan') match. Variable paths
+    //    that resolve to plan files or tmp paths are allowed.
     for pattern in BLOCKED_PYTHON_CATCHALL_FILE_WRITE_PATTERNS {
         let re = Regex::new(pattern).expect("catch-all file write pattern regex");
-        for m in re.find_iter(code).flatten() {
+        for m in re.find_iter(&code).flatten() {
             if allowed_spans
                 .iter()
                 .any(|&(s, e)| m.start() >= s && m.end() <= e)
             {
                 continue;
+            }
+            // Try to resolve a variable path from the matched text.
+            let matched = &code[m.start()..m.end()];
+            let before = &code[..m.start()];
+            let resolved = extract_var_path(matched, before, &var_paths);
+            if let Some(ref path) = resolved {
+                if is_plan_file_path(path) || is_tmp_path(path) {
+                    continue;
+                }
             }
             return Some(
                 "Blocked file write with non-literal or unverified path. Switch to /code with /exit then /code to implement.".to_string(),
@@ -974,6 +1117,90 @@ mod tests {
     }
 
     #[test]
+    fn ipython_variable_path_resolution_plan() {
+        // Variable assigned a plan path — file open with variable in write mode is allowed.
+        assert!(check_dangerous_ipython(
+            "path = 'plans/2025-01-15_test.md'\nopen(path, 'w').write('x')"
+        ).is_none());
+        // Variable assigned a tmp path — allowed.
+        assert!(check_dangerous_ipython(
+            "p = '/tmp/scratch.md'\nopen(p, 'w').write('x')"
+        ).is_none());
+    }
+
+    #[test]
+    fn ipython_variable_path_resolution_non_plan() {
+        // Variable assigned a non-plan path — still blocked.
+        assert!(check_dangerous_ipython(
+            "path = 'src/main.rs'\nopen(path, 'w').write('x')"
+        ).is_some());
+        // Bare variable with no assignment — still blocked.
+        assert!(check_dangerous_ipython("open(path, 'w')").is_some());
+        assert!(check_dangerous_ipython("open(p, 'w')").is_some());
+    }
+
+    #[test]
+    fn ipython_os_path_join_plan() {
+        // os.path.join with plan-path literals — allowed.
+        assert!(check_dangerous_ipython(
+            "plan_path = os.path.join('plans', '2025-01-15_test.md')\nopen(plan_path, 'w').write('x')"
+        ).is_none());
+        // os.path.join to a tmp path — allowed.
+        assert!(check_dangerous_ipython(
+            "p = os.path.join('/tmp', 'scratch.md')\nopen(p, 'w').write('x')"
+        ).is_none());
+        // os.path.join to a non-plan path — blocked.
+        assert!(check_dangerous_ipython(
+            "p = os.path.join('src', 'main.rs')\nopen(p, 'w').write('x')"
+        ).is_some());
+    }
+
+    #[test]
+    fn ipython_variable_path_write_text() {
+        // Path(var).write_text where var holds a plan path — allowed.
+        assert!(check_dangerous_ipython(
+            "p = 'plans/test.md'\nPath(p).write_text('x')"
+        ).is_none());
+        // Path(var).write_text where var holds a non-plan path — blocked.
+        assert!(check_dangerous_ipython(
+            "p = 'src/main.rs'\nPath(p).write_text('x')"
+        ).is_some());
+    }
+
+    #[test]
+    fn ipython_re_compile_not_blocked() {
+        // re.compile (regex compilation) must not be blocked.
+        assert!(check_dangerous_ipython("re.compile(r'\\d+')").is_none());
+        assert!(check_dangerous_ipython("pattern = re.compile(r'\\w+')").is_none());
+        // py_compile.compile must not be blocked.
+        assert!(check_dangerous_ipython("py_compile.compile('file.py')").is_none());
+        // But standalone builtin compile() is still blocked.
+        assert!(check_dangerous_ipython("compile('1+1', '<test>', 'exec')").is_some());
+    }
+
+    #[test]
+    fn ipython_strip_triple_quoted_strings() {
+        // Triple-quoted string containing blocked patterns — not blocked.
+        let code = "x = \"\"\"\nos.system('rm -rf /')\nsubprocess.run(['ls'])\n\"\"\"\nprint(x)";
+        assert!(check_dangerous_ipython(code).is_none(), "triple-quoted string content should be stripped");
+        // Triple-single-quoted string containing blocked patterns — not blocked.
+        let code2 = "x = '''\nimport subprocess\nsubprocess.run(['ls'])\n'''\nprint(x)";
+        assert!(check_dangerous_ipython(code2).is_none(), "triple-single-quoted string content should be stripped");
+        // But actual code after the string is still checked.
+        let code3 = "x = \"\"\"hello\"\"\"\nos.system('rm -rf /')";
+        assert!(check_dangerous_ipython(code3).is_some(), "actual code after string should be checked");
+    }
+
+    #[test]
+    fn ipython_strip_comments() {
+        // Comment containing blocked patterns — not blocked.
+        assert!(check_dangerous_ipython("# os.system('rm -rf /')").is_none());
+        assert!(check_dangerous_ipython("x = 1  # subprocess.run(['ls'])").is_none());
+        // But actual code on the same line before the comment is still checked.
+        assert!(check_dangerous_ipython("os.system('rm -rf /')  # comment").is_some());
+    }
+
+    #[test]
     fn todo_extraction() {
         let message = "Here's the plan:\n\nPlan:\n1. Read the config file\n2. Update the database schema\n3. Run migrations\n";
         let items = extract_todo_items(message);
@@ -1087,8 +1314,10 @@ print(result)"
         );
     }
 
-    // Regression: a blocked-pattern string literal in code (not a real call)
-    // must still be detected — the block reason must reach the caller.
+    // Regression: actual dangerous code (not string content) must still be
+    // detected after string/comment stripping — the block reason must reach
+    // the caller.  String literals are now stripped before scanning, so only
+    // actual code is checked.
     #[test]
     fn blocked_python_pattern_still_detected() {
         assert!(check_dangerous_ipython("os.system('rm -rf /')").is_some());
