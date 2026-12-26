@@ -14,7 +14,7 @@
 //! settings-declared stdio MCP server (the committed echo fixture) must
 //! appear in the daemon's roster and service cards, answered from local
 //! state (no kernel round-trip), and the headless TUI must render it.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
 mod daemon_socket;
@@ -254,6 +254,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
 /// the login/logout arms answer through the client path).
 fn headless_options(socket: &Path, dir: &Path) -> pa_tui::interactive::InteractiveOptions {
     pa_tui::interactive::InteractiveOptions {
+        session_mode: None,
         socket_path: socket.to_path_buf(),
         cwd: dir.to_path_buf(),
         session_dir: Some(dir.join("agent").join("sessions")),

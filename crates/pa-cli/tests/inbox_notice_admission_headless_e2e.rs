@@ -397,6 +397,7 @@ fn chat_options(socket: PathBuf, cwd: PathBuf) -> InteractiveOptions {
         session_dir: None,
         script_path: None,
         model_selection: ModelSelection::default(),
+        session_mode: None,
         model_catalog: Vec::new(),
         model_configured_providers: std::collections::HashSet::default(),
         model_recent_models: Vec::new(),

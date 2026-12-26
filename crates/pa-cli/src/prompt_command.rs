@@ -168,6 +168,8 @@ fn assemble_breakdown(
             can_spawn: true,
             // A prompt dump renders no delegation-effort layer.
             subagent_effort: None,
+            inside_bb: None,
+            session_mode: None,
         },
     );
     Ok((breakdown, model_prompts.errors))

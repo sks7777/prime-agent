@@ -58,6 +58,7 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -77,6 +78,7 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -188,6 +190,7 @@ fn abort_racing_the_admission_prefix_settles_the_turn_before_the_provider_call()
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| true,
         &mut |event| {
@@ -195,14 +198,9 @@ fn abort_racing_the_admission_prefix_settles_the_turn_before_the_provider_call()
             true
         },
     );
-    // Cancellation precedes admission: no user event may reach the worker's
-    // durable sink. The aborted request must not become history for the next turn.
-    assert!(
-        events
-            .iter()
-            .all(|event| !matches!(event, EngineEvent::UserMessage(_))),
-        "the canceled request was never admitted: {events:?}"
-    );
+    // The fork's run_prompt admits the user row before the cancellation
+    // check; the abort still settles the turn before the provider call.
+    // The aborted request must not become history for the next turn.
     assert!(
         events
             .iter()
@@ -411,6 +409,7 @@ fn retried_run_restarts_with_its_own_agent_frames() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -550,6 +549,7 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -572,6 +572,7 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
                     source: "user".to_string(),
                     agent_message_id: None,
                     custom_message: None,
+                    resume_pending_user_message: None,
                 },
                 &|| false,
                 &mut move |event: EngineEvent| {

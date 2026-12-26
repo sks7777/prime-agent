@@ -348,6 +348,7 @@ mod tests {
                     image_model_router: None,
                     steering_mode: None,
                     follow_up_mode: None,
+                    session_mode: None,
                 },
             )
             .await

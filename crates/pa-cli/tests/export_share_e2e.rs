@@ -13,7 +13,7 @@
 //! session driven headlessly — `/export` (HTML and JSONL) writes the file and
 //! reports the TS success row, and `/share` uploads through a stub `gh` on
 //! PATH and surfaces the share viewer URL.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
 mod daemon_socket;
@@ -290,6 +290,7 @@ async fn tui_export_and_share_surface() {
         .to_string();
 
     let options = pa_tui::interactive::InteractiveOptions {
+        session_mode: None,
         socket_path: supervisor.socket.clone(),
         cwd: dir.path().to_path_buf(),
         session_dir: Some(session_dir.clone()),

@@ -112,6 +112,7 @@ async fn turn_session_events(engine: Arc<dyn SessionEngine>) -> Vec<Value> {
                 queue_visible: true,
                 policy: TurnPolicy::Queued,
                 forced_batch: false,
+                resume_pending_user_message: None,
             }],
         )
         .await;
@@ -255,6 +256,7 @@ async fn gate_sighting_events(
                 queue_visible: true,
                 policy: TurnPolicy::Queued,
                 forced_batch: false,
+                resume_pending_user_message: None,
             }],
         )
         .await;
@@ -705,6 +707,7 @@ async fn a_shutdown_before_admission_requeues_a_prompt_behind_a_notice() {
                     queue_visible: true,
                     policy: TurnPolicy::Queued,
                     forced_batch: false,
+                    resume_pending_user_message: None,
                 }],
             )
             .await;
@@ -759,6 +762,7 @@ async fn a_suppressed_abort_still_ends_the_engine_turn() {
                     queue_visible: true,
                     policy: TurnPolicy::Queued,
                     forced_batch: false,
+                    resume_pending_user_message: None,
                 }],
             )
             .await;
@@ -813,6 +817,7 @@ async fn a_turns_tool_executions_count_onto_the_summary() {
                 queue_visible: true,
                 policy: TurnPolicy::Queued,
                 forced_batch: false,
+                resume_pending_user_message: None,
             }],
         )
         .await;
@@ -831,6 +836,7 @@ async fn a_turns_tool_executions_count_onto_the_summary() {
                 progress_note: None,
                 last_turn_error: None,
                 context_window: None,
+                session_mode: None,
             },
         )
     };
@@ -934,6 +940,7 @@ async fn model_transitions_reach_the_worker_owned_session_file() {
                     queue_visible: true,
                     policy: TurnPolicy::Queued,
                     forced_batch: false,
+                    resume_pending_user_message: None,
                 }],
             )
             .await;
@@ -1012,6 +1019,7 @@ async fn prompt_restore_boundary_is_supplied_only_for_file_backed_stores() {
                     queue_visible: true,
                     policy: TurnPolicy::Queued,
                     forced_batch: false,
+                    resume_pending_user_message: None,
                 }],
             )
             .await;
@@ -1073,6 +1081,7 @@ async fn on_turn_done_runs_without_holding_session_core_lock() {
                 queue_visible: true,
                 policy: TurnPolicy::Queued,
                 forced_batch: false,
+                resume_pending_user_message: None,
             }],
         ),
     )

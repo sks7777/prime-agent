@@ -946,6 +946,7 @@ impl RlmSubagentHost for InlineHost {
                 name,
                 session_dir: child_node.session_dir.clone(),
                 model: selector,
+                mirror_claim_nonce: None,
             })
         })
     }
@@ -1188,6 +1189,8 @@ fn roster_entry(
         label: None,
         last_activity_at: Some(state.started_at_ms),
         activity_stale_ms: None,
+        auto_mirror_thread: None,
+        waiting_mirror_admission: None,
     }
 }
 
@@ -1369,6 +1372,7 @@ mod tests {
             daemon_socket: None,
             a2a: crate::args::A2aArgs::default(),
             list_models: None,
+            list_models_acp: false,
             initial_message: None,
             initial_images: Vec::new(),
             verbose: false,
@@ -1403,6 +1407,8 @@ mod tests {
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
+            bb_mirror: None,
+            temperature: None,
             factory: None,
         });
         std::future::poll_fn(|context| {
@@ -1451,10 +1457,12 @@ mod tests {
                 model: None,
                 thinking: None,
                 subagent_effort: None,
+                temperature: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
                 spawned_by_request_id: None,
                 factory: None,
+                bb_mirror: None,
             })
             .await
             .expect("the child spawns");

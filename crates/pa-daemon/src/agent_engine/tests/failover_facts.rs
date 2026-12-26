@@ -101,6 +101,7 @@ fn failover_rebinds_model_facts_before_the_backup_can_restore_primary() {
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -243,6 +244,7 @@ fn mid_turn_set_model_during_retry_wait_excludes_failed_route_and_keeps_selectio
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -316,6 +318,7 @@ fn mid_turn_set_model_during_retry_wait_excludes_failed_route_and_keeps_selectio
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -445,6 +448,7 @@ fn mid_turn_set_model_during_backup_attempt_survives_failover_restore() {
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -452,7 +456,6 @@ fn mid_turn_set_model_during_backup_attempt_survives_failover_restore() {
     let model = engine.resolve_model().unwrap();
     engine.ensure_core_session(&model).unwrap();
     let core = engine.session.blocking_lock().as_ref().unwrap().clone();
-
     std::thread::scope(|scope| {
         let (arrived_tx, arrived_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -460,8 +463,7 @@ fn mid_turn_set_model_during_backup_attempt_survives_failover_restore() {
             for _ in 0..2 {
                 let mut stream = request(&primary);
                 let body = r#"{"error":{"message":"mock provider overloaded","type":"server_error","code":500}}"#;
-                write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            }
+                write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();            }
         });
         let backup_server = scope.spawn(move || {
             let mut stream = request(&backup);
@@ -475,8 +477,7 @@ fn mid_turn_set_model_during_backup_attempt_survives_failover_restore() {
                     "delta": {"role": "assistant", "content": "backup done"},
                     "finish_reason": "stop"}]
             });
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n").unwrap();
-        });
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n").unwrap();        });
         let running = Arc::clone(&engine);
         let turn = scope.spawn(move || {
             let mut events = Vec::new();
@@ -688,6 +689,7 @@ fn assert_failover_transition_fenced(phase: FailoverFencePhase) {
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );

@@ -147,6 +147,7 @@ async fn engine_runs_tool_loop_and_persists() {
         kernel_ready_gate: None,
         prewarm_ipython_kernel: None,
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .unwrap();
@@ -263,6 +264,7 @@ async fn spawned_child_prompt_stamps_its_depth() {
         kernel_ready_gate: None,
         prewarm_ipython_kernel: None,
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .unwrap();
@@ -342,6 +344,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             kernel_ready_gate: None,
             prewarm_ipython_kernel: None,
             queued_goal_context_purge: None,
+            session_mode: None,
         }
     }
 
@@ -548,6 +551,7 @@ async fn create_session_appends_missing_resume_settings_rows() {
         kernel_ready_gate: None,
         prewarm_ipython_kernel: None,
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .unwrap();
@@ -943,6 +947,7 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         kernel_ready_gate: None,
         prewarm_ipython_kernel: None,
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .unwrap();
@@ -1362,6 +1367,7 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                 on_background_cell: None,
                 on_late_sent_agent_message: None,
                 board_post_hook: None,
+                session_mode: None,
                 semantic_edges: None,
                 cron_store: None,
                 queued_steering_probe: None,

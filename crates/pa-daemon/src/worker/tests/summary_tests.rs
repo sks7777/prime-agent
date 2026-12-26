@@ -13,6 +13,7 @@ fn inputs() -> SummaryInputs {
         progress_note: None,
         last_turn_error: None,
         context_window: None,
+        session_mode: None,
     }
 }
 
@@ -594,6 +595,7 @@ async fn get_state_reports_owed_background_completions_on_every_read() {
         queue_visible: false,
         policy: TurnPolicy::Injected,
         forced_batch: false,
+        resume_pending_user_message: None,
     });
 
     let ordinary = worker.dispatch("get_state", &json!({})).await;

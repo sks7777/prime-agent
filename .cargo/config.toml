@@ -9,3 +9,10 @@ DO_NOT_TRACK = "1"
 # PRIME_AGENT_KERNEL_VENV to a scratch dir instead, or set this to 0 to use the
 # account venv deliberately.
 PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV = "1"
+
+# lld linker: Homebrew lld 23 (LLVM 23) understands the arm64e.x1-macos TAPI
+# tokens in the macOS 27 SDK. Rust 1.96 bundles LLD 22.1.2 which cannot parse them.
+# Setup: brew install lld && ln -sf /opt/homebrew/opt/lld/bin/ld64.lld ~/.local/bin/ld64.lld
+[target.aarch64-apple-darwin]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

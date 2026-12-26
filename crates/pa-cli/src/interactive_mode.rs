@@ -549,6 +549,7 @@ fn build_tui_options(
             thinking: config.thinking,
             subagent_effort: config.subagent_effort,
         },
+        session_mode: config.session_mode.clone(),
         no_session: options.session.no_session,
         session,
         initial_message: options.initial_message.clone(),

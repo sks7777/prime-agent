@@ -94,6 +94,7 @@ fn autonomous_gate_pass_and_failure_drive_the_loop() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -111,6 +112,7 @@ fn autonomous_gate_pass_and_failure_drive_the_loop() {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -195,6 +197,7 @@ fn the_turn_loop_is_driven_by_the_driver_trait() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -230,6 +233,7 @@ fn the_turn_loop_is_driven_by_the_driver_trait() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -280,6 +284,7 @@ fn a_turn_whose_emit_panics_leaves_no_listener_accounting_later_runs() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -298,6 +303,7 @@ fn a_turn_whose_emit_panics_leaves_no_listener_accounting_later_runs() {
         source: "user".to_string(),
         agent_message_id: None,
         custom_message: None,
+        resume_pending_user_message: None,
     };
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_prompt(0, request("go"), &|| false, &mut |event| {

@@ -132,6 +132,12 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        thinking_level: String::new(),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     sessions
         .inner

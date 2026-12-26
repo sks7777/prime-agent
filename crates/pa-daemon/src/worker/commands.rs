@@ -139,6 +139,9 @@ impl Worker {
             "reload" => self.handle_reload().await,
             "cancel_rlm_child" => self.handle_cancel_rlm_child(payload).await,
             "delete_rlm_subagent" => self.handle_delete_rlm_subagent(payload).await,
+            "resolve_rlm_mirror_admission" => {
+                self.handle_resolve_rlm_mirror_admission(payload).await
+            }
             // The engine call blocks on the engine runtime, so it
             // runs on a blocking thread like every other engine call.
             "set_rlm_max_depth" => self.handle_set_rlm_max_depth(payload).await,
@@ -216,7 +219,8 @@ impl Worker {
 
     /// The session's owner-fenced ACP MCP store: the ACP transport resolves and
     /// validates the servers before sending them; the worker fences ownership,
-    /// guards the busy turn, and rolls back a failed replacement.
+    /// registers the connection's lease, guards the busy turn, and rolls back
+    /// a failed replacement.
     fn handle_replace_acp_mcp_servers(&self, payload: &Value) -> DaemonResponse {
         let owner_id = payload
             .get("ownerId")
@@ -230,6 +234,11 @@ impl Worker {
                 None,
             );
         }
+        let lease_id = payload.get("leaseId").and_then(Value::as_str);
+        let adopt = payload
+            .get("adopt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let servers: Vec<pa_core::mcp::AcpMcpServerConfig> = payload
             .get("servers")
             .cloned()
@@ -252,10 +261,15 @@ impl Worker {
             .acp_mcp_manager()
             .unwrap_or_else(|| std::sync::Arc::clone(&self.acp_mcp));
         let manager = manager.lock().unwrap();
-        match manager.replace_acp_servers(&servers, owner_id) {
+        match manager.replace_acp_servers_leased(&servers, owner_id, lease_id, adopt) {
             // An unchanged list (same owner, identical servers) is a
-            // no-op success.
-            Ok(_) => response_success(None, "replace_acp_mcp_servers", None),
+            // no-op success; an adopted shared config keeps the incumbent
+            // owner, so the caller learns it through `adopted`.
+            Ok(outcome) => response_success(
+                None,
+                "replace_acp_mcp_servers",
+                Some(json!({ "adopted": outcome.adopted })),
+            ),
             Err(error) => {
                 // Roll back any partially applied configuration with
                 // the owner-scoped clear before surfacing the failure.

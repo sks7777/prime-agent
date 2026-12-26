@@ -493,9 +493,11 @@ async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
             thinking: None,
             subagent_effort: None,
             cwd: None,
+            temperature: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
+            bb_mirror: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor")
@@ -523,6 +525,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
                 run_id: "run".to_string(),
@@ -530,6 +533,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            bb_mirror: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -590,6 +594,7 @@ async fn an_idle_read_that_the_recheck_sees_busy_records_factory_task_busy() {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
                 run_id: "run".to_string(),
@@ -597,6 +602,7 @@ async fn an_idle_read_that_the_recheck_sees_busy_records_factory_task_busy() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            bb_mirror: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -652,6 +658,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
                 run_id: "run".to_string(),
@@ -659,6 +666,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            bb_mirror: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -740,6 +748,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
                 run_id: "run".to_string(),
@@ -747,6 +756,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            bb_mirror: None,
         })
         .await
         .expect("spawn factory child");
@@ -777,6 +787,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
                 run_id: "run".to_string(),
@@ -784,6 +795,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
                 state_id: "state".to_string(),
                 contract: None,
             }),
+            bb_mirror: None,
         })
         .await
         .expect("spawn must succeed against the fake supervisor");
@@ -1385,9 +1397,11 @@ async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_
             thinking: None,
             subagent_effort: None,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             kind: RlmSpawnKind::Subagent,
             factory: None,
+            bb_mirror: None,
         })
         .await
         .expect_err("the ordinary spawn must refuse at the limit");
@@ -1432,9 +1446,11 @@ async fn a_refinement_child_refuses_every_spawn() {
                 thinking: None,
                 subagent_effort: None,
                 cwd: None,
+                temperature: None,
                 spawned_by_request_id: None,
                 kind,
                 factory: None,
+                bb_mirror: None,
             })
             .await
             .expect_err("a refinement child's spawn must refuse");
@@ -1894,8 +1910,10 @@ async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
             subagent_effort: None,
             kind: RlmSpawnKind::Decision,
             cwd: Some(child_cwd.to_string_lossy().to_string()),
+            temperature: None,
             spawned_by_request_id: None,
             factory: None,
+            bb_mirror: None,
         })
         .await
         .expect("the decision spawn resolves through the child cwd");
@@ -1931,6 +1949,7 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         session_id: Some("child-file".to_string()),
         session_dir: display_dir.path().to_string_lossy().to_string(),
         model: String::new(),
+        thinking_level: String::new(),
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::reseeded(RunVerdict::Done),
@@ -1941,9 +1960,6 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         replied_since_task: true,
         progress_note: None,
         tool_use_count: None,
-        input_tokens: None,
-        output_tokens: None,
-        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -1959,9 +1975,17 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
                 .to_string(),
         ),
         last_emitted_status: None,
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     sessions
         .inner
@@ -2128,9 +2152,11 @@ async fn spawn_refine_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandl
             thinking: None,
             subagent_effort: None,
             cwd: None,
+            temperature: None,
             spawned_by_request_id: None,
             kind: RlmSpawnKind::Refine,
             factory: None,
+            bb_mirror: None,
         })
         .await
         .expect("the refinement child spawn must succeed against the fake supervisor");
@@ -4103,6 +4129,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         session_id: Some("child-file".to_string()),
         session_dir: "/tmp".to_string(),
         model: String::new(),
+        thinking_level: String::new(),
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::admitted(),
@@ -4113,9 +4140,6 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
-        input_tokens: None,
-        output_tokens: None,
-        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4125,9 +4149,17 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         retirement: Retirement::live(),
         session_file: None,
         last_emitted_status: None,
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     };
     // A running child that goes unreachable is the error class.
     assert!(super::lifecycle::should_mark_error(&base()));
@@ -4176,6 +4208,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         session_id: Some("child-file".to_string()),
         session_dir: "/tmp".to_string(),
         model: String::new(),
+        thinking_level: String::new(),
         label: "task".to_string(),
         started_at_ms: 0,
         run: RunState::admitted(),
@@ -4186,9 +4219,6 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
-        input_tokens: None,
-        output_tokens: None,
-        cost_usd: None,
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
@@ -4206,9 +4236,17 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
                 .to_string(),
         ),
         last_emitted_status: None,
+        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     let claimed = sessions
         .inner
@@ -4283,6 +4321,12 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        thinking_level: String::new(),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     let deleted = Arc::new(tokio::sync::Mutex::new(ChildRecord {
         rlm_child_id: "sub-deleted".to_string(),
@@ -4316,6 +4360,12 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        thinking_level: String::new(),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     {
         let mut children = sessions.inner.children.lock().await;
@@ -4410,6 +4460,12 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        thinking_level: String::new(),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
 
     // 1. Seed a prior cached acknowledgement, then publish before any supervisor
@@ -4673,6 +4729,12 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         last_published_outcome: None,
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        thinking_level: String::new(),
+        waiting_mirror_admission: false,
+        auto_mirror_thread: false,
+        mirror_claim_nonce: None,
+        mirror_admission_waker: None,
+        mirror_wait_settled: false,
     }));
     sessions
         .inner

@@ -434,6 +434,7 @@ async fn a_failed_print_run_still_drains_an_in_flight_refine() {
         daemon_socket: None,
         a2a: crate::args::A2aArgs::default(),
         list_models: None,
+        list_models_acp: false,
         initial_message: None,
         initial_images: Vec::new(),
         verbose: false,

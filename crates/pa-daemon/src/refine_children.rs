@@ -135,6 +135,8 @@ impl AgentSessionEngine {
         // release below.
         let handle = children
             .spawn(RlmSpawnRequest {
+                bb_mirror: None,
+                temperature: None,
                 prompt,
                 name: None,
                 model: None,
@@ -350,6 +352,7 @@ mod tests {
                 telemetry_disabled: None,
                 cron_store: None,
                 queued_steering_probe: None,
+                session_mode: None,
             })
             .unwrap(),
         );

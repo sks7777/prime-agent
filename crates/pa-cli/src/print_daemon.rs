@@ -130,6 +130,7 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
                     active_session_id: active_session_id.clone(),
                     message: prompt.clone(),
                     input: PromptInput {
+                        resume_pending_user_message: None,
                         content: None,
                         images: (!images.is_empty()).then(|| {
                             images

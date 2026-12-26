@@ -12,7 +12,7 @@
 //! End-to-end verifier for the clipboard/auth/update command group: a scripted
 //! daemon session driven headlessly — `/copy`, `/import`, `/traces`, `/login`,
 //! `/logout`, and `/update` through their composition-root hooks.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -551,6 +551,7 @@ fn command_options(
     update_commands: Option<UpdateCommandsHandle>,
 ) -> pa_tui::interactive::InteractiveOptions {
     pa_tui::interactive::InteractiveOptions {
+        session_mode: None,
         socket_path: socket.to_path_buf(),
         cwd: dir.to_path_buf(),
         session_dir: Some(session_dir.to_path_buf()),

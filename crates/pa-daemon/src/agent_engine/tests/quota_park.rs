@@ -45,6 +45,7 @@ fn park_engine(dir: &std::path::Path) -> AgentSessionEngine {
         telemetry_disabled: None,
         cron_store: Some(cron_store),
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap()
 }
@@ -420,6 +421,7 @@ fn reopen_park_engine(
         telemetry_disabled: Some(true),
         cron_store: Some(cron_store),
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap()
 }
@@ -874,6 +876,7 @@ async fn corrupt_cron_store_keeps_persisted_quota_park_wake_without_clobbering()
                 mutation_hook: None,
             }),
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );

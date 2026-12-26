@@ -94,6 +94,7 @@ fn unpinned_requests_carry_the_transport_setting_and_follow_a_live_switch() {
             telemetry_disabled: Some(true),
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .expect("engine"),
     );

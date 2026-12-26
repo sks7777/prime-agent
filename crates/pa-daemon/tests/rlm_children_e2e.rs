@@ -262,6 +262,8 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
+        temperature: None,
+        bb_mirror: None,
         factory: None,
     }
 }
@@ -881,8 +883,10 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
+        temperature: None,
         spawned_by_request_id: None,
         factory: None,
+        bb_mirror: None,
     };
     let handle = children
         .spawn(request)
@@ -1142,8 +1146,10 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
         subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
+        temperature: None,
         spawned_by_request_id: None,
         factory: None,
+        bb_mirror: None,
     };
     let handle = children
         .spawn(request)

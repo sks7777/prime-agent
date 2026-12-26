@@ -39,6 +39,8 @@ pub struct AgentEngineConfig {
     /// the next boundary and the steer delivers next (the follow-up lane
     /// never stops the run).
     pub queued_steering_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Initial session mode from `--session-mode` CLI flag.
+    pub session_mode: Option<pa_core::session_mode::SessionMode>,
 }
 
 /// Supervisor-link coordinates for a daemon worker.
@@ -99,6 +101,8 @@ pub(crate) struct CreateSessionResources {
     /// The creating client's mode (`interactive`, `acp`, ...) for the
     /// session's telemetry; absent reports `unknown` (TS parity).
     pub(crate) execution_mode: Option<String>,
+    /// `--session-mode <ask|plan|code|debug>`: start in a specific mode.
+    pub(crate) session_mode: Option<String>,
 }
 
 #[cfg(test)]

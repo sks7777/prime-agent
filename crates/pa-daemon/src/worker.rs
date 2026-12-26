@@ -507,6 +507,7 @@ impl Worker {
                         telemetry_disabled: config.telemetry_disabled,
                         cron_store: Some(kernel_cron_wiring(&scheduled)),
                         queued_steering_probe: queued_steering_probe.clone(),
+                        session_mode: None,
                     }) {
                         Ok(mut engine) => {
                             // The queue-backed wake installs before the
@@ -541,6 +542,7 @@ impl Worker {
                         telemetry_disabled: config.telemetry_disabled,
                         cron_store: Some(kernel_cron_wiring(&scheduled)),
                         queued_steering_probe: queued_steering_probe.clone(),
+                        session_mode: None,
                     }) {
                         Ok(mut engine) => {
                             engine.set_worker_cell_wake(std::sync::Arc::clone(&worker_cell_wake));

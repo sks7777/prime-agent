@@ -207,6 +207,7 @@ async fn a_child_fixes_a_rejected_emit_in_the_same_turn() {
         on_background_work_settled: None,
         bash_notice_wake: None,
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .expect("create_session");
@@ -358,6 +359,7 @@ async fn a_daemon_worker_child_emits_from_its_conversation_log_path() {
         on_background_work_settled: None,
         bash_notice_wake: None,
         queued_goal_context_purge: None,
+        session_mode: None,
     })
     .await
     .expect("create_session");

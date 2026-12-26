@@ -1,0 +1,1 @@
+- Plan mode, tool naming, speculative-cell, and parallel-spawn prompt guidance tightened to reduce blocked-operation errors and improve research efficiency.

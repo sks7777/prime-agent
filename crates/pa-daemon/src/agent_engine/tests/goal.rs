@@ -42,6 +42,7 @@ fn recovery_rebuild_rehydrates_the_goal_from_the_session_file() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -116,6 +117,7 @@ fn goal_start_keeps_the_prompt_images_on_the_context_row() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -135,6 +137,7 @@ fn goal_start_keeps_the_prompt_images_on_the_context_row() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -241,6 +244,7 @@ fn recovered_engine_compaction_walk_sees_the_durable_history() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -474,6 +478,7 @@ fn goal_turn_end_mints_the_loop_until_the_goal_completes() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -708,6 +713,7 @@ fn running_children_owe_the_continuation_and_settle_delivers_it() {
             telemetry_disabled: None,
             cron_store: None,
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -839,6 +845,7 @@ fn background_shell_owes_the_continuation_and_arms_the_fallback_wake() {
             telemetry_disabled: None,
             cron_store: Some(cron_store),
             queued_steering_probe: None,
+            session_mode: None,
         })
         .unwrap(),
     );
@@ -1084,6 +1091,7 @@ fn injected_custom_turn_holds_one_representation() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: Some(notice),
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -1233,6 +1241,7 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -1270,6 +1279,7 @@ fn active_goal_aborted_turn_row_broadcasts_and_goal_accounting_skips_it() {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| false,
             &mut |event| {
@@ -1376,6 +1386,7 @@ fn assert_turn_end_publishes_a_held_goal_change(message: &str, aborted: bool) {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);
@@ -1410,6 +1421,7 @@ fn assert_turn_end_publishes_a_held_goal_change(message: &str, aborted: bool) {
                 source: "user".to_string(),
                 agent_message_id: None,
                 custom_message: None,
+                resume_pending_user_message: None,
             },
             &|| aborted,
             &mut |event| {
@@ -1459,6 +1471,7 @@ fn active_goal_survives_an_abort_that_lands_before_the_provider_stream() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let engine = std::sync::Arc::new(engine);

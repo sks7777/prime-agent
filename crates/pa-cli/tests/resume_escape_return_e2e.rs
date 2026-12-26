@@ -167,6 +167,7 @@ fn session_options(
         prompt_stash,
         session_has_children: false,
         restore_dock_focus: false,
+        session_mode: None,
     }
 }
 

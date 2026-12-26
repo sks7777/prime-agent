@@ -68,6 +68,39 @@ fn write_thinking_pair_models_json(agent_dir: &std::path::Path, base_url: &str) 
     .unwrap();
 }
 
+/// The connection state's `model` metadata carries the model's context
+/// window: the ACP `usage_update` seeder reads `model.contextWindow` off
+/// `get_connection_state` (PRIME-53), so a stripped field silently
+/// disables bb's context-usage reporting for the whole session.
+#[test]
+fn model_metadata_carries_the_context_window() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
+
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir,
+        provider: Some("battery".to_string()),
+        model: Some("mock-1".to_string()),
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: None,
+        cron_store: None,
+        queued_steering_probe: None,
+        session_mode: None,
+    })
+    .unwrap();
+    let metadata = engine.model_metadata().expect("resolved model metadata");
+    assert_eq!(metadata["id"], "mock-1");
+    assert_eq!(metadata["provider"], "battery");
+    assert_eq!(metadata["contextWindow"], serde_json::json!(128_000));
+}
+
 #[test]
 fn create_config_flags_reach_the_engine_model_resolution() {
     let dir = crate::test_support::restricted_temp_dir();
@@ -89,6 +122,7 @@ fn create_config_flags_reach_the_engine_model_resolution() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     engine.configure_model(EngineModelSelection {
@@ -131,6 +165,7 @@ fn settings_default_drives_unflagged_resolution() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let model = engine.resolve_registry_model().expect("resolved model");
@@ -323,6 +358,7 @@ fn restore_test_engine(
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .expect("engine")
 }
@@ -330,6 +366,8 @@ fn restore_test_engine(
 #[test]
 fn the_startup_chain_refuses_models_outside_the_allowlist() {
     let dir = crate::test_support::restricted_temp_dir();
+    let _ambient_keys = crate::test_support::ScrubbedProviderEnv::acquire();
+    let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     std::fs::write(
@@ -351,6 +389,7 @@ fn the_startup_chain_refuses_models_outside_the_allowlist() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let error = engine
@@ -878,6 +917,8 @@ async fn a_replacement_re_clamps_the_thinking_level_against_the_restored_model()
 #[test]
 fn switch_model_never_poisons_the_selection_with_a_refused_candidate() {
     let dir = crate::test_support::restricted_temp_dir();
+    let _ambient_keys = crate::test_support::ScrubbedProviderEnv::acquire();
+    let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     std::fs::write(
@@ -899,6 +940,7 @@ fn switch_model_never_poisons_the_selection_with_a_refused_candidate() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let model = engine.resolve_registry_model().expect("resolved model");
@@ -946,6 +988,7 @@ fn switch_model_propagates_the_new_model_to_the_child_identity() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let children = engine
@@ -987,6 +1030,7 @@ fn configure_model_merges_only_present_fields() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     engine.configure_model(EngineModelSelection {
@@ -1042,6 +1086,7 @@ fn agent_engine_reports_model_resolution_failures() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let mut events: Vec<EngineEvent> = Vec::new();
@@ -1054,6 +1099,7 @@ fn agent_engine_reports_model_resolution_failures() {
             source: "user".to_string(),
             agent_message_id: None,
             custom_message: None,
+            resume_pending_user_message: None,
         },
         &|| false,
         &mut |event| {
@@ -1061,11 +1107,23 @@ fn agent_engine_reports_model_resolution_failures() {
             true
         },
     );
-    // Resolution failed before core admission: no accepted user row is emitted.
-    let [EngineEvent::Done(Err(error))] = events.as_slice() else {
-        panic!("expected only the pre-admission error, got {events:?}");
-    };
+    // The fork admits the user row before model resolution; the resolution
+    // failure still ends the turn without streaming any assistant content.
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Done(Err(error)) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("expected a pre-admission error");
     assert!(error.contains("Unknown provider"));
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            EngineEvent::AssistantMessage(_) | EngineEvent::AssistantUpdate { .. }
+        )),
+        "no assistant row streamed (model resolution failed): {events:?}"
+    );
 }
 
 #[test]
@@ -1109,6 +1167,7 @@ fn configure_model_thinking_clamps_to_the_models_supported_levels() {
         telemetry_disabled: None,
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     // Without an explicit flag the TS default applies (medium, clamped).
@@ -1209,6 +1268,7 @@ fn a_model_switch_keeps_the_agent_slot_in_sync_with_the_reported_level() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let model = engine.resolve_model().expect("resolves mock-reason");
@@ -1421,6 +1481,7 @@ fn an_inexact_model_selection_shows_one_warning_row_across_turns() {
                 telemetry_disabled: Some(true),
                 cron_store: None,
                 queued_steering_probe: None,
+                session_mode: None,
             })
             .unwrap(),
         );
@@ -1459,6 +1520,7 @@ fn unauthenticated_startup_chain_prefers_default_over_first_catalog_entry() {
         telemetry_disabled: Some(true),
         cron_store: None,
         queued_steering_probe: None,
+        session_mode: None,
     })
     .unwrap();
     let auth = pa_core::auth::AuthStorage::in_memory_without_env(

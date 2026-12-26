@@ -24,6 +24,7 @@ async fn suspended_runner_parks_a_queued_item_until_resumed() {
             queue_visible: true,
             policy: TurnPolicy::Queued,
             forced_batch: false,
+            resume_pending_user_message: None,
         });
     }
     let parked = std::sync::Arc::clone(&runner.core);
@@ -72,6 +73,7 @@ async fn a_runner_that_starts_nothing_answers_a_prompt_waiting_on_its_start() {
                 queue_visible: false,
                 policy: TurnPolicy::Direct,
                 forced_batch: false,
+                resume_pending_user_message: None,
             });
         }
         let running = tokio::spawn(async move { runner.run().await });
@@ -114,6 +116,7 @@ fn queued_prompt(message: &str, policy: TurnPolicy) -> QueuedItem {
         queue_visible: true,
         policy,
         forced_batch: false,
+        resume_pending_user_message: None,
     }
 }
 

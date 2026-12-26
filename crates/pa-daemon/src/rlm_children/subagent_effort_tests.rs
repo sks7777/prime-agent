@@ -120,6 +120,8 @@ fn spawn_request(name: &str, subagent_effort: Option<SubagentEffort>) -> RlmSpaw
         model: None,
         thinking: None,
         subagent_effort,
+        bb_mirror: None,
+        temperature: None,
         kind: RlmSpawnKind::Subagent,
         cwd: None,
         spawned_by_request_id: None,

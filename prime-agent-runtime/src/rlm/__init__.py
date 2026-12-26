@@ -37,6 +37,7 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    mirror_claim_nonce: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class RLMCreateSessionHandle:
     name: str
     session_file: Path
     model: str
+    mirror_claim_nonce: str | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,7 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
         name=name,
         session_dir=Path(session_dir),
         model=model,
+        mirror_claim_nonce=payload.get("mirror_claim_nonce"),
     )
 
 
@@ -210,6 +213,7 @@ def _create_session_handle_from_payload(payload: Any) -> RLMCreateSessionHandle:
         name=name,
         session_file=Path(session_file),
         model=model,
+        mirror_claim_nonce=payload.get("mirror_claim_nonce"),
     )
 
 
@@ -284,6 +288,7 @@ async def spawn(
     model: str | None = None,
     thinking: str | None = None,
     subagent_effort: str | None = None,
+    temperature: float | None = None,
     cwd: str | None = None,
     kind: str | None = None,
 ) -> RLMSpawnHandle:
@@ -310,6 +315,7 @@ async def spawn(
         cwd=cwd,
         kind=kind,
     )
+    return await _spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, cwd=cwd, kind=kind)
 
 
 async def _spawn(
@@ -319,6 +325,7 @@ async def _spawn(
     model: str | None = None,
     thinking: str | None = None,
     subagent_effort: str | None = None,
+    temperature: float | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
@@ -337,6 +344,8 @@ async def _spawn(
         kwargs["thinking"] = thinking
     if subagent_effort is not None:
         kwargs["subagentEffort"] = subagent_effort
+    if temperature is not None:
+        kwargs["temperature"] = temperature
     if cwd is not None:
         kwargs["cwd"] = cwd
     if factory is not None:
@@ -358,6 +367,7 @@ _SPAWN_MANY_KWARGS = frozenset(
         "model",
         "thinking",
         "subagent_effort",
+        "temperature",
         "cwd",
         "kind",
     }
@@ -1164,10 +1174,11 @@ class _RLMNamespace:
         name: str,
         model: str | None = None,
         thinking: str | None = None,
+        temperature: float | None = None,
         cwd: str | None = None,
         kind: str | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+        return await spawn(prompt, name=name, model=model, thinking=thinking, temperature=temperature, cwd=cwd, kind=kind)
 
     async def create_session(
         self,
