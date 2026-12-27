@@ -1190,7 +1190,6 @@ fn roster_entry(
         last_activity_at: Some(state.started_at_ms),
         activity_stale_ms: None,
         auto_mirror_thread: None,
-        waiting_mirror_admission: None,
     }
 }
 

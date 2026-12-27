@@ -397,9 +397,6 @@ pub(crate) struct HostedSession {
     /// lock is held across a steering request, so one session's steering
     /// requests run one at a time.
     steering: Arc<Mutex<HashMap<String, String>>>,
-    #[allow(dead_code)]
-    // PRIME-24: set on rebind attempt, read by the mirror settle path (not yet wired)
-    mirror_rebind_attempted: bool,
 }
 
 struct ActiveTurn {
@@ -1813,7 +1810,6 @@ pub(crate) async fn admit_session(
         mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
-        mirror_rebind_attempted: false,
     };
     // The ACP MCP servers ride the wire command, not a local manager.
     if !resolved.is_empty() {
@@ -2184,6 +2180,10 @@ pub(crate) async fn detach_daemon_session(link: &Arc<DaemonLink>, active_session
         .await;
 }
 
+/// How long an admission waits for a running session to finish its turn
+/// before it gives up replacing the ACP MCP servers.
+const BUSY_MCP_REPLACE_WAIT: std::time::Duration = std::time::Duration::from_mins(2);
+
 /// Resolve and check a session's ACP MCP servers against its cwd; `Err` is
 /// the request's error response.
 pub(crate) fn resolve_session_mcp_servers(
@@ -2215,29 +2215,47 @@ pub(super) async fn replace_connection_servers(
     install: McpInstall,
     resolved: &[pa_core::mcp::AcpMcpServerConfig],
 ) -> anyhow::Result<bool> {
-    let response = link
-        .request(DaemonCommand::ReplaceAcpMcpServers {
-            id: None,
-            active_session_id: daemon_session_id.to_string(),
-            owner_id: owner_id.to_string(),
-            lease_id: Some(lease_id.to_string()),
-            adopt: install == McpInstall::Adopt,
-            servers: serde_json::to_value(resolved)?,
-            rest: Map::default(),
-        })
-        .await?;
+    let servers = serde_json::to_value(resolved)?;
+    let send = || DaemonCommand::ReplaceAcpMcpServers {
+        id: None,
+        active_session_id: daemon_session_id.to_string(),
+        owner_id: owner_id.to_string(),
+        lease_id: Some(lease_id.to_string()),
+        adopt: install == McpInstall::Adopt,
+        servers: servers.clone(),
+        rest: Map::default(),
+    };
+    let mut response = link.request(send()).await?;
+    // The worker refuses a replacement while the agent is mid-turn. A
+    // session that is already live (a bb mirror thread binding to a
+    // running child) finishes that turn shortly, so wait for it instead of
+    // failing the admission. Only an install carries servers: the clears
+    // (fork handoff, failed-load cleanup, close teardown) are never
+    // refused mid-turn, so they keep their fail-fast behavior.
+    let deadline = tokio::time::Instant::now() + BUSY_MCP_REPLACE_WAIT;
+    while !resolved.is_empty()
+        && !response.success
+        && response.error.as_deref().is_some_and(is_busy_mcp_replace)
+    {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        response = link.request(send()).await?;
+    }
     if !response.success {
         anyhow::bail!(response
             .error
             .unwrap_or_else(|| "unknown error".to_string()));
     }
-    let adopted = response
+    Ok(response
         .data
-        .as_ref()
-        .and_then(|data| data.get("adopted"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(adopted)
+        .and_then(|data| data.get("adopted").and_then(Value::as_bool))
+        .unwrap_or(false))
+}
+
+fn is_busy_mcp_replace(error: &str) -> bool {
+    error.contains("while the agent is running")
 }
 
 async fn clear_connection_servers(
@@ -2530,6 +2548,27 @@ fn cancelled_response(id: &Value) -> Value {
     )
 }
 
+/// True when the admitted prompt is only a mirror control marker line
+/// (`[rlm-mirror:<nonce>]` with nothing after it).
+fn is_rlm_mirror_control_prompt(text: &str) -> bool {
+    crate::rlm_bb_mirror::parse_rlm_mirror_marker(text)
+        .is_some_and(|marker| marker.remaining.trim().is_empty())
+}
+
+/// The response for a consumed mirror control marker: an empty completed
+/// turn, so the thread ends idle with no model call and no worker dispatch.
+fn mirror_marker_response(id: &Value) -> Value {
+    jsonrpc::response(
+        id,
+        &serde_json::to_value(types::AcpStopReasonResponse {
+            stop_reason: types::AcpStopReason::EndTurn,
+            usage: None,
+            meta: None,
+        })
+        .expect("serializes"),
+    )
+}
+
 /// Render a prompt-block failure as the ACP invalid-params error. The TS
 /// SDK validates the request schema; the Rust port validates the blocks it
 /// actually reads.
@@ -2770,6 +2809,12 @@ async fn prompt_turn(
         Ok(admitted) => admitted,
         Err(error) => return prompt_block_error(&id, &error),
     };
+    // A mirror control marker on its own is not a task: the bb mirror
+    // thread sends it as its only first turn, and the child already runs
+    // the task. Answer an empty completed turn without reaching the worker.
+    if is_rlm_mirror_control_prompt(&admitted.text) {
+        return mirror_marker_response(&id);
+    }
     let Some((hosted_daemon_session_id, producer)) =
         resolve_attached_daemon_session(state, |guard| {
             guard
@@ -3714,7 +3759,6 @@ async fn handle_session_fork(
         mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
-        mirror_rebind_attempted: false,
     };
     // MCP server replacement (same as session/new).
     let replace_skipped = resolved.is_empty() && state.lock().await.mcp_server_names.is_empty();
@@ -3949,7 +3993,6 @@ mod tests {
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
             steering: Arc::default(),
-            mirror_rebind_attempted: false,
         }
     }
 

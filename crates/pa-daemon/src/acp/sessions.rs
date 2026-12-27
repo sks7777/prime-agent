@@ -286,6 +286,22 @@ async fn handle_session_load_inner(
 /// Returns the session's binding and how `admit_session` installs the ACP
 /// MCP servers; the connection rebinds once the admission succeeded.
 /// `Err` is the request's error response.
+/// True when the file is a session persisted under the agent's artifacts
+/// tree, where RLM children live; the mirror attach binds only those.
+fn is_mirror_artifacts_file(session_file: &Path) -> bool {
+    session_file.is_file()
+        && crate::paths::agent_dir()
+            .ok()
+            .and_then(|agent_dir| {
+                crate::paths::sessions_dir(&agent_dir)
+                    .ok()
+                    .and_then(|sessions_dir| sessions_dir.parent().map(|p| p.to_path_buf()))
+            })
+            .is_some_and(|agent_root| {
+                session_file.starts_with(agent_root.join("session-artifacts"))
+            })
+}
+
 pub(super) async fn open_saved_session(
     id: &Value,
     session_id: &str,
@@ -315,8 +331,8 @@ pub(super) async fn open_saved_session(
     // bb resumes with the ACP session id from `session/new`, which is not the
     // runtime session id the catalog rows carry. Resolve it through the
     // cross-process registry before treating the id as unknown.
-    let row = if let Some(row) = requested_id {
-        Some(row)
+    let row: Option<Value> = if let Some(row) = requested_id {
+        Some(row.clone())
     } else {
         // The registry lives in the bound session's session directory, the
         // same source the fork handler reads it from.
@@ -329,14 +345,61 @@ pub(super) async fn open_saved_session(
         let resolved = session_dir.and_then(|session_dir| {
             super::session_registry::resolve_session(session_dir, session_id)
         });
+        // A connection bound to a session that has not persisted yet
+        // reports no session dir (bb's mirror thread is created this way).
+        // The mirror ACP id is registered in the default sessions dir, the
+        // same registry `bb prime-agent attach` writes, so resolve there.
+        let resolved = match resolved {
+            Some(resolved) => Some(resolved),
+            None => crate::paths::agent_dir()
+                .ok()
+                .and_then(|agent_dir| crate::paths::sessions_dir(&agent_dir).ok())
+                .and_then(|session_dir| {
+                    super::session_registry::resolve_session(&session_dir, session_id)
+                }),
+        };
         registry_mcp_owner = resolved
             .as_ref()
             .map(|resolved| resolved.entry.mcp_owner_id.clone());
-        let runtime_session_id = resolved.and_then(|resolved| resolved.entry.runtime_session_id);
-        sessions
+        let runtime_session_id = resolved
+            .as_ref()
+            .and_then(|resolved| resolved.entry.runtime_session_id.clone());
+        let catalog_row = sessions
             .into_iter()
             .flatten()
-            .find(|row| row["id"].as_str() == runtime_session_id.as_deref())
+            .find(|row| row["id"].as_str() == runtime_session_id.as_deref());
+        match (catalog_row, resolved) {
+            (Some(row), _) => Some(row.clone()),
+            // A registered session file the catalog page does not carry
+            // (an RLM child persisted under session-artifacts, as the bb
+            // mirror thread binds): the registry entry names the file and
+            // the cwd, which is all the load needs. Scoped to the agent's
+            // own artifacts tree and to the requesting workspace, so a
+            // foreign client's registry id cannot pull another project's
+            // session here.
+            (None, Some(resolved)) => resolved
+                .entry
+                .session_file
+                .as_deref()
+                .filter(|file| is_mirror_artifacts_file(Path::new(file)))
+                .filter(|_| match params.cwd.as_deref() {
+                    // No requested cwd: the client sent no workspace to
+                    // check against; the mirror flow always sends one.
+                    None => true,
+                    Some(requested) => super::same_cwd(
+                        Path::new(requested),
+                        Path::new(resolved.entry.cwd.as_str()),
+                    ),
+                })
+                .map(|session_file| {
+                    json!({
+                        "id": resolved.entry.runtime_session_id.clone(),
+                        "cwd": resolved.entry.cwd,
+                        "path": session_file,
+                    })
+                }),
+            (None, None) => None,
+        }
     };
     let Some(row) = row else {
         trace_load(id, session_id, "not_found");
@@ -412,50 +475,77 @@ pub(super) async fn open_saved_session(
                 // Foreign live holder: Create/reuse remains primary; Reattach
                 // is the compatibility fallback. A failed reattach may be a
                 // stale holder, so it enters the bounded recovery below.
-                trace_load(id, session_id, "reattach_compatibility_fallback");
-                let reattach = link
-                    .request(DaemonCommand::Reattach {
-                        id: None,
-                        active_session_id: bound.active_session_id.clone(),
-                        target_active_session_id: holder_id.clone(),
-                        client_id: None,
-                        capabilities: None,
-                        resume_cursor: None,
-                        telemetry_disabled: None,
-                        recovery_config: None,
-                        env: None,
-                        launch_env: None,
-                        rest: Map::default(),
+                // Only reattach when the holder serves the loaded file: a
+                // holder of another file (a mismatched registry id or an
+                // unrelated live session) must fail the load instead of
+                // silently switching to a foreign session.
+                let serves_same_file = response
+                    .error_info
+                    .as_ref()
+                    .and_then(|info| match info {
+                        DaemonErrorInfo::SessionAlreadyActive { session_path, .. } => {
+                            Some(session_path.clone())
+                        }
+                        _ => None,
                     })
-                    .await;
-                match reattach {
-                    Ok(response) if response.success => {
-                        if let Some(summary) = response
-                            .data
-                            .filter(|data| data.get("sessionId").and_then(Value::as_str).is_some())
-                        {
+                    .is_some_and(|session_path| {
+                        let Some(loaded) = row["path"].as_str().map(Path::new) else {
+                            return false;
+                        };
+                        match std::fs::canonicalize(loaded) {
+                            Ok(loaded) => std::fs::canonicalize(&session_path)
+                                .map(|holder| holder == loaded)
+                                .unwrap_or(false),
+                            Err(_) => Path::new(&session_path) == loaded,
+                        }
+                    });
+                if !serves_same_file {
+                    trace_load(id, session_id, "foreign_file_holder");
+                } else {
+                    trace_load(id, session_id, "reattach_compatibility_fallback");
+                    let reattach = link
+                        .request(DaemonCommand::Reattach {
+                            id: None,
+                            active_session_id: bound.active_session_id.clone(),
+                            target_active_session_id: holder_id.clone(),
+                            client_id: None,
+                            capabilities: None,
+                            resume_cursor: None,
+                            telemetry_disabled: None,
+                            recovery_config: None,
+                            env: None,
+                            launch_env: None,
+                            rest: Map::default(),
+                        })
+                        .await;
+                    match reattach {
+                        Ok(response) if response.success => {
+                            if let Some(summary) = response.data.filter(|data| {
+                                data.get("sessionId").and_then(Value::as_str).is_some()
+                            }) {
+                                existing_holder = true;
+                                break summary;
+                            }
+                            let summary = fetch_connection_state(link, &holder_id)
+                                .await
+                                .unwrap_or(Value::Null);
+                            if summary.get("sessionId").and_then(Value::as_str).is_none() {
+                                return Err(internal(anyhow::anyhow!(
+                                    "reattached holder returned no runtime session identity"
+                                )));
+                            }
                             existing_holder = true;
                             break summary;
                         }
-                        let summary = fetch_connection_state(link, &holder_id)
-                            .await
-                            .unwrap_or(Value::Null);
-                        if summary.get("sessionId").and_then(Value::as_str).is_none() {
-                            return Err(internal(anyhow::anyhow!(
-                                "reattached holder returned no runtime session identity"
-                            )));
+                        Ok(response) => {
+                            last_error = response.error.unwrap_or_else(|| {
+                                "reattach to the previous session holder failed".to_string()
+                            });
                         }
-                        existing_holder = true;
-                        break summary;
+                        Err(error) => last_error = error.to_string(),
                     }
-                    Ok(response) => {
-                        last_error = response.error.unwrap_or_else(|| {
-                            "reattach to the previous session holder failed".to_string()
-                        });
-                    }
-                    Err(error) => last_error = error.to_string(),
+                    trace_load(id, session_id, "reattach_failed");
                 }
-                trace_load(id, session_id, "reattach_failed");
             }
             None => trace_load(id, session_id, "create_failed_untyped"),
         }

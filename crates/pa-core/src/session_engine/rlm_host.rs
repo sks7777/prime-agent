@@ -84,10 +84,6 @@ pub struct RlmSubagentEntry {
     pub last_activity_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_stale_ms: Option<u64>,
-    /// True while a bb-mirror child is parked waiting for its mirror
-    /// thread's first prompt (PRIME-11).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_mirror_admission: Option<bool>,
     /// True when this child was auto-mirrored into a bb thread (PRIME-24).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_mirror_thread: Option<bool>,
@@ -1212,7 +1208,6 @@ mod tests {
                     label: Some("child agent".into()),
                     last_activity_at: Some(1_000),
                     activity_stale_ms: None,
-                    waiting_mirror_admission: None,
                     auto_mirror_thread: None,
                 }])
             })
@@ -1238,7 +1233,6 @@ mod tests {
                         label: None,
                         last_activity_at: None,
                         activity_stale_ms: None,
-                        waiting_mirror_admission: None,
                         auto_mirror_thread: None,
                     },
                     outcome: Some("deleted"),

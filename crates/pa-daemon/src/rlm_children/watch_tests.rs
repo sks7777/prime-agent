@@ -1981,11 +1981,7 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     }));
     sessions
         .inner
@@ -4155,11 +4151,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     };
     // A running child that goes unreachable is the error class.
     assert!(super::lifecycle::should_mark_error(&base()));
@@ -4242,11 +4234,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     }));
     let claimed = sessions
         .inner
@@ -4322,11 +4310,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         thinking_level: String::new(),
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     }));
     let deleted = Arc::new(tokio::sync::Mutex::new(ChildRecord {
         rlm_child_id: "sub-deleted".to_string(),
@@ -4361,11 +4345,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         thinking_level: String::new(),
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     }));
     {
         let mut children = sessions.inner.children.lock().await;
@@ -4461,11 +4441,7 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         thinking_level: String::new(),
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     }));
 
     // 1. Seed a prior cached acknowledgement, then publish before any supervisor
@@ -4730,11 +4706,7 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         thinking_level: String::new(),
-        waiting_mirror_admission: false,
         auto_mirror_thread: false,
-        mirror_claim_nonce: None,
-        mirror_admission_waker: None,
-        mirror_wait_settled: false,
     }));
     sessions
         .inner

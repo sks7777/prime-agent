@@ -442,18 +442,6 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    /// The one record matching a selector, or the TS selector errors
-    /// (`No direct RLM {kind} matches ...` / `... is ambiguous ...`).
-    pub(super) async fn find_record(&self, target: &str) -> Option<Arc<Mutex<ChildRecord>>> {
-        let children = self.children.lock().await;
-        for record in children.iter() {
-            if record.lock().await.matches(target) {
-                return Some(Arc::clone(record));
-            }
-        }
-        None
-    }
-
     pub(super) async fn resolve_record(
         &self,
         target: &str,
@@ -516,26 +504,6 @@ impl SupervisorChildSessionsInner {
                 .into_iter()
                 .map(|record| Arc::new(Mutex::new(record))),
         );
-    }
-
-    /// Fire a deferred-admission mirror child's waker (PRIME-11 happy
-    /// path). Returns `false` when the child is not found or already
-    /// settled.
-    pub(super) async fn resolve_mirror_admission(&self, child_id: &str) -> bool {
-        let record = match self.find_record(child_id).await {
-            Some(record) => record,
-            None => return false,
-        };
-        let mut record = record.lock().await;
-        if !record.waiting_mirror_admission || record.mirror_wait_settled {
-            return false;
-        }
-        record.mirror_wait_settled = true;
-        record.waiting_mirror_admission = false;
-        if let Some(waker) = record.mirror_admission_waker.take() {
-            let _ = waker.send(());
-        }
-        true
     }
 }
 
@@ -653,11 +621,7 @@ fn ledger_child_records(
             last_published_outcome: None,
             outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            waiting_mirror_admission: false,
             auto_mirror_thread: false,
-            mirror_claim_nonce: None,
-            mirror_admission_waker: None,
-            mirror_wait_settled: false,
         });
     }
     records

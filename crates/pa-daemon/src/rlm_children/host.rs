@@ -17,9 +17,9 @@ use super::{
     RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
 use crate::rlm_bb_mirror::{
-    bb_mirror_env_from_process, bb_reasoning_level_from_thinking, build_rlm_mirror_prompt,
-    mirror_thread_title, new_mirror_claim_nonce, should_auto_mirror_rlm_child,
-    spawn_bb_mirror_thread, BbMirrorSpawnOptions, BB_MIRROR_WAIT_TIMEOUT_MS,
+    bb_mirror_env_from_process, bb_reasoning_level_from_thinking, mirror_thread_title,
+    new_mirror_claim_nonce, should_auto_mirror_rlm_child, spawn_bb_mirror_thread,
+    BbMirrorSpawnOptions, BB_MIRROR_WAIT_TIMEOUT_MS,
 };
 use std::collections::HashMap;
 
@@ -192,20 +192,20 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     })
                 })
                 .transpose()?;
+            // The child's eventual working directory: the create below runs
+            // it there, so the decision model resolves from the same
+            // project-scoped settings the child's engine reads
+            // (`SettingsManager::create(cwd, agent_dir)`), never from the
+            // parent's cwd — the two can name different `decisionModel`
+            // values.
+            let cwd = resolve_child_cwd(
+                Path::new(identity.cwd.as_deref().unwrap_or("/")),
+                request.cwd.as_deref(),
+                "rlm.spawn",
+            )?;
             let admission = async {
                 this.assert_name_available(&name, identity.rlm_depth + 1)
                     .await?;
-                // The child's eventual working directory: the create
-                // below runs it there, so the decision model resolves from
-                // the same project-scoped settings the child's engine
-                // reads (`SettingsManager::create(cwd, agent_dir)`), never
-                // from the parent's cwd — the two can name different
-                // `decisionModel` values.
-                let cwd = resolve_child_cwd(
-                    Path::new(identity.cwd.as_deref().unwrap_or("/")),
-                    request.cwd.as_deref(),
-                    "rlm.spawn",
-                )?;
                 // A decision child runs the settings decision model: the
                 // spawn refuses with the same actionable message the
                 // decision path serves while the setting is unset or
@@ -334,11 +334,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     last_published_outcome: None,
                     outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-                    waiting_mirror_admission: false,
                     auto_mirror_thread: false,
-                    mirror_claim_nonce: None,
-                    mirror_admission_waker: None,
-                    mirror_wait_settled: false,
                 };
                 let record = Arc::new(Mutex::new(record));
                 this.children.lock().await.push(Arc::clone(&record));
@@ -352,56 +348,66 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // child into the bb thread list (PRIME-24). Explicit bb_mirror
             // modes: Some(false) forces a plain invisible child; Some(true)
             // defers admission to a caller-provided mirror thread.
+            // Auto-mirror: a depth-0 bb session mirrors a plain rlm.spawn
+            // child into the bb thread list (PRIME-24) by making the bb thread
+            // load the child's own session. Explicit bb_mirror modes:
+            // Some(false) forces a plain invisible child; Some(true) defers
+            // admission to a caller-provided mirror thread.
             let mirror_claim_nonce: Option<String> = if request.bb_mirror != Some(false) {
                 let env: HashMap<String, String> = std::env::vars().collect();
                 if should_auto_mirror_rlm_child(identity.rlm_depth, &env) {
                     let nonce = new_mirror_claim_nonce();
-                    let mirror_prompt = build_rlm_mirror_prompt(&nonce, &request.prompt);
                     let title = mirror_thread_title(&name, &request.prompt);
-                    if let Some(bb_env) = bb_mirror_env_from_process(&env) {
-                        // Pass the full model selector: bb's --model forwards it
-                        // to the ACP provider (prime-agent) which resolves it.
-                        let model_id = model.clone();
-                        let reasoning =
-                            bb_reasoning_level_from_thinking(request.thinking.as_deref());
-                        match spawn_bb_mirror_thread(BbMirrorSpawnOptions {
-                            project_id: bb_env.project_id,
-                            environment_id: bb_env.environment_id,
-                            title,
-                            prompt: mirror_prompt,
-                            bb_command: bb_env.bb_cli,
-                            timeout_ms: Some(BB_MIRROR_WAIT_TIMEOUT_MS),
-                            model: Some(model_id),
-                            reasoning_level: reasoning,
-                        })
-                        .await
-                        {
-                            Ok(_) => {
-                                let mut record_guard = record.lock().await;
-                                record_guard.auto_mirror_thread = true;
-                                record_guard.mirror_claim_nonce = Some(nonce.clone());
-                                Some(nonce)
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "pa-daemon: bb mirror thread spawn failed for {child_id}: {error:#}"
-                                );
-                                None
+                    let mirror_inputs =
+                        bb_mirror_env_from_process(&env).zip(created.session_id.clone());
+                    match mirror_inputs {
+                        Some((bb_env, runtime_session_id)) => {
+                            // Pass the full model selector: bb's --model forwards it
+                            // to the ACP provider (prime-agent) which resolves it.
+                            let model_id = model.clone();
+                            let reasoning =
+                                bb_reasoning_level_from_thinking(request.thinking.as_deref());
+                            match spawn_bb_mirror_thread(BbMirrorSpawnOptions {
+                                project_id: bb_env.project_id,
+                                session_file: created.session_file.clone(),
+                                runtime_session_id,
+                                sessions_dir: this.sessions_dir(),
+                                environment_id: bb_env.environment_id,
+                                title,
+                                nonce: nonce.clone(),
+                                cwd: cwd.to_string_lossy().to_string(),
+                                bb_data_dir: env.get("BB_DATA_DIR").cloned(),
+                                bb_command: bb_env.bb_cli,
+                                timeout_ms: Some(BB_MIRROR_WAIT_TIMEOUT_MS),
+                                model: Some(model_id),
+                                reasoning_level: reasoning,
+                            })
+                            .await
+                            {
+                                Ok(outcome) if outcome.thread_id.is_some() => {
+                                    let mut record_guard = record.lock().await;
+                                    record_guard.auto_mirror_thread = true;
+                                    Some(nonce)
+                                }
+                                // The thread was created without a usable id:
+                                // nothing was bound, so the child stays a
+                                // plain child and the flags must not claim a
+                                // mirror.
+                                Ok(_) => None,
+                                Err(error) => {
+                                    eprintln!(
+                                        "pa-daemon: bb mirror thread spawn failed for {child_id}: {error:#}"
+                                    );
+                                    None
+                                }
                             }
                         }
-                    } else {
-                        None
+                        None => None,
                     }
                 } else if request.bb_mirror == Some(true) {
-                    let nonce = new_mirror_claim_nonce();
-                    let (waker, _waiter) = tokio::sync::oneshot::channel();
-                    {
-                        let mut record_guard = record.lock().await;
-                        record_guard.waiting_mirror_admission = true;
-                        record_guard.mirror_claim_nonce = Some(nonce.clone());
-                        record_guard.mirror_admission_waker = Some(waker);
-                    }
-                    Some(nonce)
+                    // The explicit mirror caller brings its own thread; the
+                    // nonce only names the mirror for the returned handle.
+                    Some(new_mirror_claim_nonce())
                 } else {
                     None
                 }
@@ -742,7 +748,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                                     label: None,
                                     last_activity_at: Some(deleted.started_at_ms),
                                     activity_stale_ms: None,
-                                    waiting_mirror_admission: None,
                                     auto_mirror_thread: None,
                                 },
                                 outcome: Some("deleted"),

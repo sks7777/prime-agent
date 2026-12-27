@@ -85,7 +85,6 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_bash",
     "cancel_rlm_child",
     "delete_rlm_subagent",
-    "resolve_rlm_mirror_admission",
     "wait_for_idle",
     "wait_for_headless_completion",
     "get_session_header",
@@ -697,9 +696,6 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::DeleteRlmSubagent {
             active_session_id, ..
         }
-        | DaemonCommand::ResolveRlmMirrorAdmission {
-            active_session_id, ..
-        }
         | DaemonCommand::WaitForIdle {
             active_session_id, ..
         }
@@ -1016,7 +1012,6 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::CancelRlmChild { .. } => "cancel_rlm_child",
         DaemonCommand::FactoryActivity { .. } => "factory_activity",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
-        DaemonCommand::ResolveRlmMirrorAdmission { .. } => "resolve_rlm_mirror_admission",
         DaemonCommand::WaitForIdle { .. } => "wait_for_idle",
         DaemonCommand::WaitForHeadlessCompletion { .. } => "wait_for_headless_completion",
         DaemonCommand::GetSessionHeader { .. } => "get_session_header",

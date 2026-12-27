@@ -1,0 +1,1 @@
+- Fixed bb mirror subagents running twice: a mirror thread spawned from bb now loads the child's own session through a keyed attach record instead of executing the task a second time, so one worker per child runs and the thread shows the child's live output.

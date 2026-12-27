@@ -228,22 +228,8 @@ struct ChildRecord {
     outcome_publish_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// True while a bb-mirror child is parked waiting for its mirror
-    /// thread's first prompt (PRIME-11).
-    waiting_mirror_admission: bool,
     /// True when this child was auto-mirrored into a bb thread (PRIME-24).
     auto_mirror_thread: bool,
-    /// Claim nonce for the runtime-written mirror claim, removed when the
-    /// mirror wait settles (PRIME-24).
-    #[allow(dead_code)] // PRIME-24: written at spawn, read by the rebind path (not yet wired)
-    mirror_claim_nonce: Option<String>,
-    /// Waker for a deferred-admission mirror child: fired when the mirror
-    /// thread's first prompt reaches the child worker (PRIME-11). `None`
-    /// for plain children and after the wait settles.
-    mirror_admission_waker: Option<tokio::sync::oneshot::Sender<()>>,
-    /// True once the mirror wait settled (timeout, cancel, or waker fired);
-    /// prevents a double settle (PRIME-11 hardening).
-    mirror_wait_settled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1169,11 +1155,7 @@ impl SupervisorChildSessions {
                 last_published_outcome: None,
                 outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-                waiting_mirror_admission: false,
                 auto_mirror_thread: false,
-                mirror_claim_nonce: None,
-                mirror_admission_waker: None,
-                mirror_wait_settled: false,
             })));
     }
 
@@ -1217,13 +1199,6 @@ impl SupervisorChildSessions {
         self.inner.delete_inactive_subagent(child_id).await
     }
 
-    /// Resolve a mirror child's deferred admission after the ACP frontend
-    /// rebound (PRIME-11 happy path). Returns `false` if the child is not
-    /// found or already settled.
-    pub(crate) async fn resolve_mirror_admission(&self, child_id: &str) -> bool {
-        self.inner.resolve_mirror_admission(child_id).await
-    }
-
     fn entry(record: &ChildRecord) -> RlmSubagentEntry {
         let running = record.run.is_running();
         RlmSubagentEntry {
@@ -1247,7 +1222,6 @@ impl SupervisorChildSessions {
             label: (!record.label.is_empty()).then(|| record.label.clone()),
             last_activity_at: Some(record.started_at_ms),
             activity_stale_ms: None,
-            waiting_mirror_admission: record.waiting_mirror_admission.then_some(true),
             auto_mirror_thread: record.auto_mirror_thread.then_some(true),
         }
     }
@@ -1636,6 +1610,16 @@ impl SupervisorChildSessionsInner {
     fn child_session_dir(&self, child_id: &str, identity: &ParentIdentity) -> Result<PathBuf> {
         rlm_child_session_dir(&self.agent_dir, identity.session_id.as_deref(), child_id)
             .with_context(|| format!("spawn RLM child session dir {child_id}"))
+    }
+
+    /// The agent sessions directory that holds the session files and the
+    /// cross-process ACP session registry.
+    fn sessions_dir(&self) -> PathBuf {
+        // The same resolution the session/load fallback and every
+        // supervisor consumer use, so the registry writer and readers agree
+        // even when PRIME_AGENT_SESSION_DIR overrides the root.
+        crate::paths::sessions_dir(&self.agent_dir)
+            .unwrap_or_else(|_| self.agent_dir.join("sessions"))
     }
 }
 
