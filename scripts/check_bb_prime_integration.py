@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """bb prime-agent integration verification after v0.10.0 to v0.10.1.
 
-21 test cases across three tiers:
+22 test cases across three tiers:
   Tier A (6): ACP session lifecycle - daemon-socket, mock provider, no bb CLI.
-  Tier B (8): bb mirror threads - real bb CLI against the production daemon.
+  Tier B (9): bb mirror threads - real bb CLI against the production daemon.
   Tier C (5): supervisor/worker lifecycle - daemon-socket, mock provider.
 
 Safety: Tier B never kills the production daemon or its workers.
@@ -677,6 +677,51 @@ def t_b8(binary, timeout):
     bb_delete_thread(thread_id)
     cleanup(root)
 
+
+def bb_thread_log(thread_id, timeout_s=30):
+    cmd = ["bb", "thread", "log", "--json", thread_id]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    if proc.returncode != 0:
+        return []
+    return json.loads(proc.stdout)
+
+
+@test("B9 parallel_spawn_3_no_duplicates_history", "B")
+def t_b9(binary, timeout):
+    if not BB_PROJECT_ID:
+        return
+    root = make_root()
+    uid = str(int(time.time()))
+    code = (
+        "import asyncio\n"
+        "async def spawn_one(name):\n"
+        "    h = await rlm.spawn('reply pong', name=name)\n"
+        "    return h.name\n"
+        "handles = await asyncio.gather(\n"
+        "    spawn_one('b9-worker-1-" + uid + "'),\n"
+        "    spawn_one('b9-worker-2-" + uid + "'),\n"
+        "    spawn_one('b9-worker-3-" + uid + "'),\n"
+        ")\n"
+        "print('spawned', len(handles), 'children:', list(handles))"
+    )
+    prompt_path, result_path = write_prompt(root, "b9", code)
+    thread_id = bb_spawn_thread(prompt_path, title="B9-parallel-3", timeout_s=timeout)
+    assert thread_id, "no thread id"
+    bb_wait_thread(thread_id, timeout_s=timeout)
+    children = bb_list_child_threads(thread_id)
+    assert isinstance(children, list), "children is not a list"
+    assert len(children) == 3, "expected 3 mirror threads, got " + str(len(children))
+    for child in children:
+        child_id = child["id"]
+        events = bb_thread_log(child_id)
+        event_types = [e.get("type", "") for e in events]
+        has_items = any("item/" in t for t in event_types)
+        assert has_items, (
+            "mirror thread " + child_id + " has no item events in log; "
+            "history replay is empty. Types: " + str(event_types[:10])
+        )
+    bb_delete_thread(thread_id)
+    cleanup(root)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
